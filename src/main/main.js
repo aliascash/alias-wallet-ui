@@ -557,6 +557,8 @@ async function stopOrphanedDaemon(dataDir) {
 // and every later try failed with "already unlocked" -- an endless loop.
 const UNLOCK_TIMEOUT_MS = 30 * 60 * 1000;
 
+let walletStakingOnly = false;  // see rpc()
+
 async function rpc(method, params = []) {
   const res = await axios.post(`http://${RPC_HOST}:${RPC_PORT}/`, {
     jsonrpc: '1.0',
@@ -573,6 +575,10 @@ async function rpc(method, params = []) {
     timeout: method === 'walletpassphrase' ? UNLOCK_TIMEOUT_MS : 30000,
   });
   if (res.data.error) throw new Error(res.data.error.message);
+  // getinfo does not say whether the wallet is unlocked for staking only, so
+  // remember it from the last unlock; each walletpassphrase replaces it.
+  if (method === 'walletpassphrase') walletStakingOnly = params[2] === true;
+  else if (method === 'walletlock') walletStakingOnly = false;
   return res.data.result;
 }
 
@@ -833,6 +839,7 @@ const DEFAULT_OPTIONS = {
   VisibleTransactions: [],
 };
 ipcMain.handle('alias:daemon-started-at', () => daemonStartedAt);
+ipcMain.handle('alias:unlock-staking-only', () => walletStakingOnly);
 ipcMain.handle('alias:get-options', () => {
   const stored = settings.get('options') || {};
   return Object.assign({}, DEFAULT_OPTIONS, stored, { Zoom: zoomPercent() });

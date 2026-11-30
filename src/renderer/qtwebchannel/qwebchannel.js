@@ -151,17 +151,32 @@ window.addEventListener('unhandledrejection', (e) => {
   // C++ WalletModel::UnlockContext: prompt if needed, restore lock when done.
   async function withUnlock(action) {
     const status = await getEncryptionStatus();
-    if (status === 0 || status === 1) return await action();  // unencrypted or already unlocked
+    // Unlocked for staking only, the daemon refuses to send or sign, so ask
+    // for the passphrase as if locked and return to staking-only afterwards.
+    const stakingOnly = status === 1 && await isUnlockedForStakingOnly();
+    if (status === 0 || (status === 1 && !stakingOnly)) return await action();
     const r = await askPassphrase('unlock');
     if (!r || !r.passphrase) throw new Error('cancelled');
     try {
+      // The daemon refuses walletpassphrase while unlocked at all.
+      if (stakingOnly) await rpc('walletlock', []);
       // walletpassphrase <passphrase> <timeout> [stakingOnly]
       await rpc('walletpassphrase', [r.passphrase, 60]);
     } catch (e) {
       throw new Error('Wallet unlock failed: ' + (e.message || e));
     }
     try { return await action(); }
-    finally { try { await rpc('walletlock', []); } catch (_) {} }
+    finally {
+      try {
+        await rpc('walletlock', []);
+        if (stakingOnly) await rpc('walletpassphrase', [r.passphrase, 99999999, true]);
+      } catch (_) {}
+    }
+  }
+
+  async function isUnlockedForStakingOnly() {
+    try { return !!(window.aliasBridge.unlockStakingOnly && await window.aliasBridge.unlockStakingOnly()); }
+    catch (_) { return false; }
   }
 
   // Sidebar userAction handlers (matches askpassphrasedialog.cpp invocation
@@ -1649,7 +1664,7 @@ window.addEventListener('unhandledrejection', (e) => {
       }
       return updates;
     }
-    let lastEncStatus = -1;
+    let lastEncStatus = '';  // encryption status, plus 's' when unlocked for staking only
 
     // Blank the RESERVED balance row at startup. The UI's formatValue clears
     // a cell when value === 0 and showZero is false, so dispatching
@@ -1703,11 +1718,13 @@ window.addEventListener('unhandledrejection', (e) => {
           0, 0  // immature: not exposed in getinfo
         );
         const enc = encStatusFromInfo(info);
-        if (enc !== lastEncStatus) {
+        const stakingOnly = enc === 1 && await isUnlockedForStakingOnly();
+        const encKey = enc + (stakingOnly ? 's' : '');
+        if (encKey !== lastEncStatus) {
           walletModel.encryptionStatus = enc;
-          dispatch('walletModel', 'encryptionStatusChanged', enc);
-          applyEncryptionStateToDOM(enc, false /* stakingOnly: TODO track via walletpassphrase arg */);
-          lastEncStatus = enc;
+          if (enc !== parseInt(lastEncStatus, 10)) dispatch('walletModel', 'encryptionStatusChanged', enc);
+          applyEncryptionStateToDOM(enc, stakingOnly);
+          lastEncStatus = encKey;
         }
         // getstakinginfo gives us the full priority chain + rich "Staking"
         // tooltip data. Tolerate failure — staking icon falls back to the
@@ -1766,14 +1783,17 @@ window.addEventListener('unhandledrejection', (e) => {
       // master+account but didn't generate default addresses) seed the two
       // defaults so the Receive tab matches the original.
       try {
-        let byAddr = await rpc('listreceivedbyaddress', [0, true]).catch(() => []);
+        // A failed call (e.g. a 30 s timeout while the daemon is busy after
+        // an update) is not an empty wallet: creating the defaults then added
+        // a second "Default Public/Private Address" to wallets that had them.
+        let byAddr = await rpc('listreceivedbyaddress', [0, true]).catch(() => null);
         for (const r of (Array.isArray(byAddr) ? byAddr : [])) if (r.address) addressLabels.set(r.address, r.account || '');
         if (Array.isArray(byAddr) && byAddr.length === 0) {
           try { await rpc('getnewaddress',        ['Default Public Address']);  } catch (_) {}
-          byAddr = await rpc('listreceivedbyaddress', [0, true]).catch(() => []);
+          byAddr = await rpc('listreceivedbyaddress', [0, true]).catch(() => null);
         }
         let privAddrs = await rpc('listprivateaddresses', []).catch(() => null);
-        if (!privAddrs || !privAddrs['Stealth Address']) {
+        if (privAddrs && !privAddrs['Stealth Address']) {
           try { await rpc('getnewprivateaddress', ['Default Private Address']); } catch (_) {}
           privAddrs = await rpc('listprivateaddresses', []).catch(() => null);
         }

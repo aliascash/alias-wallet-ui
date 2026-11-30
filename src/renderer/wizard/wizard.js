@@ -275,13 +275,14 @@
     // and creating them unconditionally left two "Default Public Address"
     // rows in Receive.
     try {
-      const pub = await rpcRetry('listreceivedbyaddress', [0, true]).catch(() => []);
-      if (!Array.isArray(pub) || pub.length === 0)
+      // Only on a confirmed empty list; an error is not an empty wallet.
+      const pub = await rpcRetry('listreceivedbyaddress', [0, true]);
+      if (Array.isArray(pub) && pub.length === 0)
         await rpcRetry('getnewaddress', ['Default Public Address']);
     } catch (_) {}
     try {
-      const priv = await rpcRetry('listprivateaddresses', []).catch(() => null);
-      if (!priv || !priv['Stealth Address'])
+      const priv = await rpcRetry('listprivateaddresses', []);
+      if (priv && !priv['Stealth Address'])
         await rpcRetry('getnewprivateaddress', ['Default Private Address']);
     } catch (_) {}
   }
