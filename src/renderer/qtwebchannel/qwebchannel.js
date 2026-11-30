@@ -1091,9 +1091,11 @@ window.addEventListener('unhandledrejection', (e) => {
   // Replace Qt's C++ side which polled the daemon and emit'd signals into JS.
   // Three loops: connections and sync progress every SYNC_MS, getinfo for
   // balances, lock and staking every STATUS_MS, and transactions + addresses
-  // every POLL_MS.
+  // every POLL_MS. A new block at the tip also runs the other two at once.
+  // SYNC_MS matches 4.4.x's MODEL_UPDATE_DELAY (guiconstants.h); its calls
+  // skip the daemon's main lock, so polling them this often is cheap.
 
-  const SYNC_MS = 2000;
+  const SYNC_MS = 500;
   const STATUS_MS = 5000;
   const POLL_MS = 8000;
 
@@ -1310,6 +1312,8 @@ window.addEventListener('unhandledrejection', (e) => {
   let lastPeerHeight = 0;
   let lastTipBlockTime = 0;  // unix seconds of our current chain tip
   let lastTipKnownHash = '';
+  let lastTipHeight = -1;    // block count when the tip time was last read
+  let lastCaughtUp = false;  // last applySyncStateToDOM: at the peers' height
 
   function medianOf(arr) {
     if (!arr.length) return 0;
@@ -1387,13 +1391,19 @@ window.addEventListener('unhandledrejection', (e) => {
     // peers temporarily drop to 0; the live nTotalBlocks drives the %.
     if (nTotalBlocks > lastPeerHeight) lastPeerHeight = nTotalBlocks;
     // Refresh our tip block time (= clientModel->getLastBlockDate()).
-    refreshTipBlockTime();
+    // Only a new block changes the tip time; getbestblockhash waits for the
+    // main lock, so it is not asked on every tick.
+    if (!tipTimePending && (blocks !== lastTipHeight || !lastTipBlockTime)) {
+      lastTipHeight = blocks;
+      refreshTipBlockTime();
+    }
 
     const denom    = nTotalBlocks > 0 ? nTotalBlocks : lastPeerHeight;
     const haveTip  = denom > 0;
     // "Up to date" predicate (spectregui.cpp:667-668): caught up AND last
     // block age < 30 min.
     const caughtUp = haveTip && blocks >= denom;
+    lastCaughtUp = caughtUp;
     const nowSecs  = Math.floor(Date.now() / 1000);
     const secsSinceTip = lastTipBlockTime > 0 ? Math.max(0, nowSecs - lastTipBlockTime) : Infinity;
     const recent   = secsSinceTip < 30 * 60;
@@ -1717,6 +1727,7 @@ window.addEventListener('unhandledrejection', (e) => {
     // waits for it and for the whole wallet balance.
     let syncedToTip = null;
     let syncBusy = false;
+    let lastBlocks = -1;
     async function syncTick() {
       if (syncBusy) return;
       syncBusy = true;
@@ -1729,6 +1740,10 @@ window.addEventListener('unhandledrejection', (e) => {
         // .outofsync ribbons inside the "Up to date" branch.
         if (syncedToTip === true) $('.outofsync').hide();
         else if (syncedToTip === false) $('.outofsync').show();
+        // 4.4.x updated balances and transactions on each new block. Only at
+        // the tip: during a sync blocks arrive faster than these calls run.
+        if (lastBlocks >= 0 && blocks !== lastBlocks && lastCaughtUp) { status(); poll(); }
+        lastBlocks = blocks;
       } catch (_) { /* daemon down: status() retries and reports it */ }
       finally { syncBusy = false; }
     }
