@@ -708,6 +708,8 @@ ipcMain.handle('alias:wizard-complete', async (_event, passphrase) => {
   if (passphrase) {
     try {
       await rpc('walletpassphrase', [passphrase, SESSION_UNLOCK_SECS]);
+      // Then locked, as 4.4.1 starts a new wallet after its login dialog.
+      await rpc('walletlock', []);
     } catch (e) {
       // Non-fatal — main window can still open. Most likely cause:
       // wallet ended up unencrypted somehow; user can lock/unlock
@@ -1600,9 +1602,10 @@ async function routeStartup() {
   createTray();
 
   let daemonReady = false;
+  let collected;
   while (true) {
     // 1. Collect passphrase — no daemon needed.
-    const collected = await collectPassphraseAtLogin();
+    collected = await collectPassphraseAtLogin();
     if (!collected) {
       console.log('[startup] unlock cancelled — quitting.');
       app.quit(); return;
@@ -1656,6 +1659,13 @@ async function routeStartup() {
         daemonReady = false;
       }
     }
+  }
+
+  // 4.4.1 unlocks at login only to load the balance and locks again unless
+  // "staking only" is ticked (spectre.cpp:340, UnlockContext relock).
+  if (!collected.stakingOnly) {
+    try { await rpc('walletlock', []); }
+    catch (e) { console.warn('[startup] walletlock failed:', e.message); }
   }
 
   // 4. Final message before window.loadIndex() — spectre.cpp:350
