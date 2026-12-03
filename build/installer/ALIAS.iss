@@ -284,3 +284,7 @@ Type: files; Name: "{app}\resources\daemon\aliaswalletd.exe"
 
 [UninstallDelete]
 Type: files; Name: "{app}\datadir.txt"
+; The app's UI state (window size, Options, caches, main.log), never the
+; wallet folder in Roaming. Inno updates in place without uninstalling, so
+; an update keeps it.
+Type: filesandordirs; Name: "{localappdata}\{#MyAppName}"

@@ -249,17 +249,3 @@ SectionEnd
 ; loaded yet at customHeader time, so LangString here trips warning 7025
 ; which electron-builder treats as a build-fail. MUI_COMPONENTSPAGE_NODESC
 ; above hides the description pane entirely.)
-
-; Remove the app's UI state folder, %LOCALAPPDATA%\ALIAS (window size,
-; Options, Chromium caches, main.log), never the wallet folder. Read from the
-; environment: with an all-users context $LOCALAPPDATA is ProgramData, which
-; holds the wallet of an all-users install. Skipped on an update, because
-; electron-builder runs the old uninstaller then too.
-!macro customUnInstall
-  ${IfNot} ${isUpdated}
-    ReadEnvStr $0 LOCALAPPDATA
-    ${If} $0 != ""
-      RMDir /r "$0\ALIAS"
-    ${EndIf}
-  ${EndIf}
-!macroend
