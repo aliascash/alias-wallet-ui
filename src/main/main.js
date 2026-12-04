@@ -86,7 +86,7 @@ for (const oldDir of [path.join(getDataDir(), 'ui'),
 // A packaged build has no console, so a startup that fails before the first
 // window leaves nothing to read -- a report of "tray icon, no window" could
 // not be diagnosed at all. Mirror console output to <datadir>/ui/main.log.
-// Safe to persist: nothing here prints credentials, and alias.conf and the
+// Safe to persist: nothing here prints credentials, and ALIAS.conf and the
 // daemon's arguments are never logged.
 try {
   const logPath = path.join(UI_STATE_DIR, 'main.log');
@@ -163,7 +163,7 @@ const settings = new Store({
 let RPC_PORT = 36657;
 const RPC_HOST = '127.0.0.1';
 const RPC_USER = 'aliaswallet';
-// Regenerated per launch, but adopted from an existing alias.conf when one is
+// Regenerated per launch, but adopted from an existing ALIAS.conf when one is
 // present -- see writeAliasConf(). A daemon left running from an earlier
 // session keeps serving with the password it was started with, so minting a
 // fresh one each launch made every RPC call fail with 401 against that
@@ -231,10 +231,24 @@ function getDataDir() {
   return cachedDataDir;
 }
 
+// 4.4.x and earlier 5.1.0 builds named it alias.conf. Writing ALIAS.conf over
+// it would keep the old name on Windows and macOS, which ignore case, so
+// rename it; a rename that changes only the case works on every OS.
+function aliasConfPath(dataDir) {
+  const conf = path.join(dataDir, 'ALIAS.conf');
+  try {
+    const names = fs.readdirSync(dataDir);
+    if (names.includes('alias.conf') && !names.includes('ALIAS.conf')) {
+      fs.renameSync(path.join(dataDir, 'alias.conf'), conf);
+    }
+  } catch (e) { /* no data dir yet */ }
+  return conf;
+}
+
 function writeAliasConf() {
   const dataDir = getDataDir();
   fs.mkdirSync(dataDir, { recursive: true });
-  const confPath = path.join(dataDir, 'alias.conf');
+  const confPath = aliasConfPath(dataDir);
   // These five are ours and are rewritten every launch. Everything else in
   // the file belongs to the user -- addnode=, staking=, proxy= and so on --
   // and used to be destroyed on every start, so there was no way to pin a
@@ -372,7 +386,9 @@ function startDaemon() {
   // scan is skipped. Next normal launch without the var will rescan forward.
   // -rpcthreads: the default 4 can all be waiting on the daemon's main lock
   // during a sync, and the sync icon's calls then queue behind them.
-  const daemonArgs = [`-datadir=${dataDir}`, '-server', '-rpcthreads=8'];
+  // -conf names the file outright: daemons before Build80 look only for
+  // alias.conf, which on Linux is not ALIAS.conf.
+  const daemonArgs = [`-datadir=${dataDir}`, `-conf=${aliasConfPath(dataDir)}`, '-server', '-rpcthreads=8'];
   if (process.env.ALIAS_DISABLEWALLET === '1') {
     daemonArgs.push('-disablewallet');
     console.log('ALIAS_DISABLEWALLET=1 — launching daemon with -disablewallet');
@@ -497,7 +513,7 @@ const SILENT_RPC_METHODS = new Set(['listanonoutputs', 'getaccount']);
 
 // Pick the RPC port before the daemon is launched. Tries the usual one and
 // otherwise lets the OS hand us a free one; the number is written into
-// alias.conf, so the daemon and the app always agree.
+// ALIAS.conf, so the daemon and the app always agree.
 function chooseRpcPort(preferred) {
   return new Promise((resolve) => {
     const probe = net.createServer();
@@ -522,7 +538,7 @@ function chooseRpcPort(preferred) {
 async function stopOrphanedDaemon(dataDir) {
   let port, user, pass;
   try {
-    const conf = fs.readFileSync(path.join(dataDir, 'alias.conf'), 'utf8');
+    const conf = fs.readFileSync(aliasConfPath(dataDir), 'utf8');
     const mPort = conf.match(/^rpcport=(\d+)$/m);
     const mUser = conf.match(/^rpcuser=(.+)$/m);
     const mPass = conf.match(/^rpcpassword=(.+)$/m);

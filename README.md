@@ -8,7 +8,7 @@ Electron-based desktop front-end for ALIAS Wallet. Replaces the Qt-based GUI fro
 +-------------------------------------------+
 | Electron main process (src/main/main.js)  |
 |  - spawns aliaswalletd                    |
-|  - writes alias.conf w/ random rpcpassword|
+|  - writes ALIAS.conf w/ random rpcpassword|
 |  - ipcMain.handle('alias:rpc')            |
 +--------------------+----------------------+
                      |  IPC
@@ -107,7 +107,7 @@ CI/CD: the GitHub Actions secrets and variables required by the release workflow
 
 - Port: `36657` (loopback only).
 - User: `aliaswallet`.
-- Password: regenerated per launch (24 random bytes hex). Written to `~/.alias/alias.conf` (`%APPDATA%/Alias/alias.conf` on Windows, `~/Library/Application Support/Alias/alias.conf` on macOS).
+- Password: regenerated per launch (24 random bytes hex). Written to `~/.alias/ALIAS.conf` (`%APPDATA%/Alias/ALIAS.conf` on Windows, `~/Library/Application Support/Alias/ALIAS.conf` on macOS).
 - Renderer never sees credentials — all RPC goes through `ipcMain.handle('alias:rpc')`.
 
 ## Porting the bridge
