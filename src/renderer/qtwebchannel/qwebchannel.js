@@ -75,7 +75,11 @@ window.addEventListener('unhandledrejection', (e) => {
     if (!window.aliasBridge) {
       return Promise.reject(new Error('aliasBridge not available (preload not wired?)'));
     }
-    return window.aliasBridge.rpc(method, params || []);
+    // Electron prefixes errors from the main process with "Error invoking
+    // remote method 'alias:rpc': Error: "; keep just the daemon's message.
+    return window.aliasBridge.rpc(method, params || []).catch((e) => {
+      throw new Error(String((e && e.message) || e).replace(/^Error invoking remote method '[^']*': (Error: )?/, ''));
+    });
   }
 
   // The daemon hardcodes "Alias Foundation" in walletdb.cpp for the dev
@@ -125,6 +129,66 @@ window.addEventListener('unhandledrejection', (e) => {
     console.warn('[shim] ' + label + ' failed:', err && err.message ? err.message : err);
   }
 
+  // Address Book "Add": store the address the user typed, under its label
+  // (4.4.1 AddressTableModel::addRow, Send), public or private.
+  async function addContact(label, address) {
+    try { await rpc('addressbook', ['add', address, label || '']); }
+    catch (e) {
+      dispatch('bridge', 'newAddressResult', false, String((e && e.message) || e), '', true);
+      return '';
+    }
+    dispatch('bridge', 'newAddressResult', true, '', address, true);
+    const stealth = address.length > 75;
+    sentAddresses.set(address, null);
+    dispatch('bridge', 'emitAddresses', [{
+      address,
+      label:       label || '(no label)',
+      label_value: label || '',
+      pubkey:      stealth ? 'Stealth Address' : 'n/a',
+      type:        'S',
+      at:          stealth ? 2 : 1,
+    }]);
+    return address;
+  }
+
+  // 4.4.1 tells the user why a send failed; the daemon's message says it.
+  // Tests can set window.__aliasShim.alertOverride, as for the dialogs above.
+  async function walletManagement(signal, params, unlock) {
+    let result;
+    try {
+      const call = () => rpc('walletmanagement', params);
+      result = unlock ? await withUnlock(call) : await call();
+    } catch (e) {
+      logRpcError('walletmanagement ' + params[0], e);
+      result = { error_msg: String((e && e.message) || e) };
+    }
+    if (result && result.error_msg === 'cancelled') result.error_msg = '';
+    dispatch('bridge', signal, result || { error_msg: '' });
+    return result || { error_msg: '' };
+  }
+
+  // A native message box, as 4.4.1's QMessageBox. Tests set alertOverride.
+  async function showMessage(title, message) {
+    const override = window.__aliasShim && window.__aliasShim.alertOverride;
+    if (typeof override === 'function') return override(title, message);
+    try { await window.aliasBridge.showAlert(title, message); }
+    catch (_) { /* no dialog available */ }
+  }
+  const showSendError = (message) => showMessage('Send Coins', message);
+  // A Yes/Cancel question. Tests set confirmSendOverride.
+  async function confirmDialog(title, message, extra) {
+    const override = window.__aliasShim && window.__aliasShim.confirmSendOverride;
+    if (typeof override === 'function') return !!(await override(Object.assign({ title, message }, extra)));
+    if (!window.aliasBridge || !window.aliasBridge.confirmSend) return false;
+    return !!(await window.aliasBridge.confirmSend({ title, message }));
+  }
+  const WRONG_PASSPHRASE = 'The passphrase entered for the wallet decryption was incorrect.';
+  // The daemon's own text for a wrong passphrase; anything else is shown as is.
+  const passphraseError = (e) => {
+    const msg = String((e && e.message) || e);
+    return /incorrect/i.test(msg) ? WRONG_PASSPHRASE : msg;
+  };
+
   // ---------- encryption helpers ----------
 
   // Returns 0 = Unencrypted, 1 = Unlocked, 2 = Locked (matches the UI's enum).
@@ -163,7 +227,7 @@ window.addEventListener('unhandledrejection', (e) => {
       // walletpassphrase <passphrase> <timeout> [stakingOnly]
       await rpc('walletpassphrase', [r.passphrase, 60]);
     } catch (e) {
-      throw new Error('Wallet unlock failed: ' + (e.message || e));
+      throw new Error('Wallet unlock failed: ' + passphraseError(e));
     }
     try { return await action(); }
     finally {
@@ -189,15 +253,19 @@ window.addEventListener('unhandledrejection', (e) => {
     try {
       await rpc('encryptwallet', [r.passphrase]);
     } catch (e) {
-      // encryptwallet typically restarts the daemon — connection drops mid-call.
-      console.warn('[shim] encryptwallet returned/threw (expected at restart):', e.message);
+      // The daemon stops right after encrypting, which can drop the
+      // connection mid-call; only an answer from the daemon is a failure.
+      const msg = String((e && e.message) || e);
+      if (!/ECONNRESET|ECONNREFUSED|socket hang up|timeout/i.test(msg)) {
+        logRpcError('encryptwallet', e);
+        await showMessage('Wallet encryption failed',
+          'Wallet encryption failed due to an internal error. Your wallet was not encrypted.\n\n' + msg);
+        return;
+      }
     }
     // Match the original: QApplication::quit() after a successful encrypt,
-    // with the same warning text the C++ dialog showed. Use the native
-    // alert IPC so the titlebar shows "ALIAS" rather than the package name.
-    const showAlert = window.aliasBridge && window.aliasBridge.showAlert;
-    const showFn = showAlert ? showAlert : (t, m) => { window.alert(t + '\n\n' + m); };
-    await showFn(
+    // with the same warning text the C++ dialog showed.
+    await showMessage(
       'Wallet encrypted',
       'ALIAS will close now to finish the encryption process. ' +
       'Remember that encrypting your wallet cannot fully protect ' +
@@ -216,7 +284,10 @@ window.addEventListener('unhandledrejection', (e) => {
       await rpc('walletpassphrasechange', [r.oldPass, r.newPass]);
     } catch (e) {
       logRpcError('walletpassphrasechange', e);
+      await showMessage('Wallet encryption failed', passphraseError(e));
+      return;
     }
+    await showMessage('Wallet encrypted', 'Wallet passphrase was successfully changed.');
   }
   async function actionToggleLock() {
     const status = await getEncryptionStatus();
@@ -235,7 +306,10 @@ window.addEventListener('unhandledrejection', (e) => {
     const params = [r.passphrase, 99999999];
     if (r.stakingOnly) params.push(true);
     try { await rpc('walletpassphrase', params); }
-    catch (e) { logRpcError('walletpassphrase', e); }
+    catch (e) {
+      logRpcError('walletpassphrase', e);
+      await showMessage('Wallet unlock failed', passphraseError(e));
+    }
   }
 
   // ---------- bridge ----------
@@ -249,6 +323,9 @@ window.addEventListener('unhandledrejection', (e) => {
   // properties — assigning bridge._pendingRecipients would clash with the
   // stub returned by the getter.
   const pendingRecipients = [];
+  // Address rows last sent to the UI (address -> label/pubkey/type), so a
+  // poll sends only changes; add and delete update it too.
+  const sentAddresses = new Map();
 
   const bridge = {
     // --- lifecycle ---
@@ -332,16 +409,19 @@ window.addEventListener('unhandledrejection', (e) => {
       const label = await this.getAddressLabel(address);
       dispatch('bridge', 'getAddressLabelForSelectorResult', label, selector || '', fallback || '');
     },
+    // As 4.4.1: renames any address, private ones too, and adds one that
+    // is not in the book yet.
     updateAddressLabel: async function (address, label) {
-      try { await rpc('setaccount', [address, label || '']); }
-      catch (e) { logRpcError('setaccount', e); }
+      try { await rpc('addressbook', ['label', address, label || '']); }
+      catch (e) { logRpcError('addressbook label', e); }
     },
     // addressType: 0=normal, 1=stealth, 2=BIP32 (see qt/walletmodel.h).
     // UI handler: newAddressResult(success: bool, errorMsg: string,
     //                              address: string, send: bool).
     // `send` echoes back the 4th arg (true=for send-side new address,
     // false=for receive-side); UI uses it to decide what to clear/show.
-    newAddress: async function (label, addressType, address /* unused */, send) {
+    newAddress: async function (label, addressType, address, send) {
+      if (send) return addContact(label, String(address || '').trim());
       const cmd = (addressType === 1) ? 'getnewprivateaddress' : 'getnewaddress';
       try {
         const addr = await rpc(cmd, label ? [label] : []);
@@ -370,26 +450,22 @@ window.addEventListener('unhandledrejection', (e) => {
         return '';
       }
     },
+    // 4.4.1 removes a contact; its own receiving addresses cannot be removed.
     deleteAddress: async function (address) {
-      // Original ALIAS's WalletModel called DelAddressBookName directly on
-      // the wallet. The daemon doesn't expose that as RPC, so we mirror the
-      // user-visible outcome by clearing the label via setaccount('') —
-      // which is the closest equivalent for own addresses (Bitcoin's RPC
-      // rejects setaccount on foreign addresses, which the original C++
-      // would have refused to remove anyway since removeRows() refuses
-      // Receiving-type rows).
-      if (!address) return;
-      try { await rpc('setaccount', [address, '']); }
-      catch (e) { logRpcError('setaccount(clear)', e); }
+      if (!address) return false;
+      try { await rpc('addressbook', ['delete', address]); }
+      catch (e) { logRpcError('addressbook delete', e); return false; }
+      sentAddresses.delete(address);
+      return true;
     },
 
     // --- chain / wallet info ---
     populateTransactionTable: async function () {
       try {
-        const txs = await rpc('listtransactions', ['*', 50, 0]);
-        dispatch('bridge', 'emitTransactions', mergeStakeEntries(txs).map(translateTx));
-        return txs;
-      } catch (e) { logRpcError('listtransactions', e); return []; }
+        const records = await rpc('listtransactionrecords', [50, 0]);
+        dispatch('bridge', 'emitTransactions', records.map(recordRow));
+        return records;
+      } catch (e) { logRpcError('listtransactionrecords', e); return []; }
     },
     getInfo: async function () {
       try { return await rpc('getinfo', []); }
@@ -687,185 +763,98 @@ window.addEventListener('unhandledrejection', (e) => {
         return { error_msg: e.message || String(e) };
       }
     },
-    transactionDetails: async function (txid) {
-      // Mirror TransactionDesc::toHTML — emits an HTML block with
-      // Transaction ID / Block Hash / Status / Date / Source / Net amount /
-      // per-destination credit/debit lines + chainz.cryptoid explorer
-      // links. The UI handler appends this to #transaction-info via
-      // .html().
+    // TransactionDesc::toHTML of the row, as 4.4.1 showed it; the id is the
+    // row's "txid-idx".
+    transactionDetails: async function (id) {
       try {
-        const tx = await rpc('gettransaction', [txid]);
-        if (!tx) {
-          dispatch('bridge', 'transactionDetailsResult', '');
-          return;
-        }
-        const explorer = 'https://chainz.cryptoid.info/alias/';
-        const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
-        const dateStr = tx.time ? formatDateTime(tx.time * 1000) : '';
-        const fmt = (n) => (n == null ? '' : Number(n).toFixed(8) + ' ALIAS');
-        const explorerLink = (path, label) => `<a href="javascript:void(0)" onclick='bridge.urlClicked(${JSON.stringify(explorer + path)})'>${esc(label)}</a>`;
-
-        let h = '<div class="tx-desc" style="font-family:Montserrat,sans-serif">';
-        h += `<b>Transaction ID:</b> ${explorerLink('tx.dws?' + tx.txid, tx.txid)}<br>`;
-        if (tx.blockhash) {
-          h += `<b>Block Hash:</b> ${explorerLink('block.dws?' + tx.blockhash, tx.blockhash)}<br>`;
-        }
-        const confs = tx.confirmations || 0;
-        let status;
-        if (confs < 0)       status = 'conflicted';
-        else if (confs === 0) status = '0/unconfirmed';
-        else if (confs < 10)  status = `${confs}/unconfirmed`;
-        else                  status = `${confs} confirmations`;
-        h += `<b>Status:</b> ${esc(status)}<br>`;
-        if (dateStr) h += `<b>Date:</b> ${esc(dateStr)}<br>`;
-        if (tx.generated) h += `<b>Source:</b> Generated<br>`;
-        if (tx.fee !== undefined && tx.fee !== 0) {
-          h += `<b>Transaction fee:</b> ${esc(fmt(tx.fee))}<br>`;
-        }
-        if (tx.amount !== undefined) {
-          h += `<b>Net amount:</b> ${esc(fmt(tx.amount))}<br>`;
-        }
-        // Per-destination details
-        if (Array.isArray(tx.details)) {
-          for (const d of tx.details) {
-            const dir = d.category === 'send' ? 'Debit' : 'Credit';
-            const addr = d.address || '';
-            h += `<br><b>${esc(dir)}:</b> ${esc(fmt(d.amount))}`;
-            if (addr) h += `<br><b>To/From:</b> ${esc(addr)}`;
-            if (d.account) h += `<br><b>Label:</b> ${esc(d.account)}`;
-            if (d.narration) h += `<br><b>Narration:</b> ${esc(d.narration)}`;
-            h += '<br>';
-          }
-        }
-        // Optional comment/message stored in the wallet entry
-        if (tx.comment)   h += `<br><b>Comment:</b><br>${esc(tx.comment)}<br>`;
-        if (tx.to)        h += `<br><b>Comment-To:</b><br>${esc(tx.to)}<br>`;
-        h += '</div>';
-
-        dispatch('bridge', 'transactionDetailsResult', h);
+        const r = await rpc('gettransactiondesc', [id]);
+        dispatch('bridge', 'transactionDetailsResult', (r && r.html) || '');
       } catch (e) {
-        logRpcError('gettransaction', e);
-        dispatch('bridge', 'transactionDetailsResult', `<div class="tx-desc-error">Error loading transaction: ${(e && e.message) || e}</div>`);
+        logRpcError('gettransactiondesc', e);
+        const esc = String((e && e.message) || e).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
+        dispatch('bridge', 'transactionDetailsResult', '<div class="tx-desc-error">Error loading transaction: ' + esc + '</div>');
       }
     },
 
-    // --- send flow ---
-    //
-    // Original C++ pattern: addRecipient(...) queues; sendCoins(...) drains
-    // and dispatches one RPC per recipient based on txnType:
-    //   0 = TXT_SPEC_TO_SPEC   → sendtoaddress
-    //   1 = TXT_SPEC_TO_ANON   → sendpublictoprivate
-    //   2 = TXT_ANON_TO_ANON   → sendprivate
-    //   3 = TXT_ANON_TO_SPEC   → sendprivatetopublic
+    // --- send flow, as 4.4.1's SpectreBridge: addRecipient queues,
+    // sendCoins confirms and sends them all as one transaction through the
+    // daemon's sendcoins, which makes 4.4.1's checks and gives its messages.
+    //   txnType 0 public->public, 1 public->private,
+    //           2 private->private, 3 private->public
     addRecipient: function (address, label, narration, amount, txnType) {
-      // amount is in satoshis (qint64); RPC takes ALIAS as float string.
       pendingRecipients.push({
         address, label: label || '', narration: narration || '',
-        amount: Number(amount) / 1e8, txnType: Number(txnType) || 0,
+        amount: Math.round(Number(amount) || 0), txnType: Number(txnType) || 0,
       });
       dispatch('bridge', 'addRecipientResult', true);
     },
     sendCoins: async function (useCoinControl, changeAddress) {
       const queue = pendingRecipients.splice(0);
       if (queue.length === 0) { dispatch('bridge', 'sendCoinsResult', false); return; }
+      const fail = async (message) => {
+        if (message) await showSendError(message);
+        dispatch('bridge', 'sendCoinsResult', false);
+      };
+      // GetRingSizeMinMax(): since fork V3 the only ring size is 10.
+      const RING_SIZE = 10;
+      const fromPrivate = (r) => r.txnType === 2 || r.txnType === 3;
+      if (queue.some((r) => fromPrivate(r) !== fromPrivate(queue[0])))
+        return fail('Input types must match for all recipients.');
 
-      // Confirm dialog text — direct port of spectrebridge.cpp::sendCoins.
-      // Each recipient is formatted differently based on txnTypeInd:
-      //   0 SPEC_TO_SPEC: "<amt> ALIAS from your public balance to <label> (<addr>)"
-      //   1 SPEC_TO_ANON: "<amt> ALIAS from public to private, using address <label> (<addr>)"
-      //   2 ANON_TO_ANON: "<amt> ALIAS from your private balance, ring size <N>, to <label> (<addr>)"
-      //   3 ANON_TO_SPEC: "<amt> ALIAS from private to public, ring size <N>, using address <label> (<addr>)"
-      // Conversion when single recipient is SPEC_TO_ANON or ANON_TO_SPEC.
-      const fmtAmt = (alias) => Number(alias).toFixed(8) + ' ALIAS';
-      const RING_SIZE = 10; // mirrors GetRingSizeMinMax default; only shown for anon
+      const amt = (r) => formatAmount(r.amount) + ' ALIAS';
       const lines = queue.map((r) => {
-        const amt = fmtAmt(r.amount);
-        const dest = `${r.label || ''} (${r.address})`.trim();
+        const dest = `${r.label} (${r.address})`;
         switch (r.txnType) {
-          case 1: return `${amt} from public to private, using address ${dest}`;
-          case 2: return `${amt} from your private balance, ring size ${RING_SIZE}, to ${dest}`;
-          case 3: return `${amt} from private to public, ring size ${RING_SIZE}, using address ${dest}`;
-          case 0:
-          default: return `${amt} from your public balance to ${dest}`;
+          case 1: return `${amt(r)} from public to private, using address ${dest}`;
+          case 2: return `${amt(r)} from your private balance, ring size ${RING_SIZE}, to ${dest}`;
+          case 3: return `${amt(r)} from private to public, ring size ${RING_SIZE}, using address ${dest}`;
+          default: return `${amt(r)} from your public balance to ${dest}`;
         }
       });
-      const joined = lines.join(' and ');
       const isConversion = queue.length === 1 && (queue[0].txnType === 1 || queue[0].txnType === 3);
-      const message = (isConversion ? 'Are you sure you want to convert ' : 'Are you sure you want to send ') + joined + '?';
+      const message = (isConversion ? 'Are you sure you want to convert ' : 'Are you sure you want to send ')
+        + lines.join(' and ') + '?';
+      if (!await confirmDialog('Confirm send coins', message, { queue })) return fail();
 
-      let ok = true;
-      const cOverride = window.__aliasShim && window.__aliasShim.confirmSendOverride;
-      if (typeof cOverride === 'function') {
-        ok = await cOverride({ message, queue });
-      } else if (window.aliasBridge && window.aliasBridge.confirmSend) {
-        ok = await window.aliasBridge.confirmSend({ title: 'Confirm send coins', message });
+      let coinControl = null;
+      if (useCoinControl) {
+        const state = await window.aliasBridge.coinControlGet();
+        coinControl = { inputs: state.selected, change: changeAddress || '' };
       }
-      if (!ok) { dispatch('bridge', 'sendCoinsResult', false); return; }
-
-      const rpcFor = (t) => ({
-        0: 'sendtoaddress', 1: 'sendpublictoprivate',
-        2: 'sendprivate',   3: 'sendprivatetopublic',
-      })[t] || 'sendtoaddress';
-
-      // Selected UTXOs from the Coin Control dialog (window.__aliasShim.coinControl.selected).
-      const selectedUtxos = (useCoinControl && window.__aliasShim && window.__aliasShim.coinControl
-        && Array.isArray(window.__aliasShim.coinControl.selected))
-          ? window.__aliasShim.coinControl.selected
-          : [];
-
-      // Only public→public sends support raw-tx coin control; anon RPCs build
-      // their own input selection internally.
-      const isPublicOnly = queue.every((r) => r.txnType === 0);
-      const useRawTx = useCoinControl && selectedUtxos.length > 0 && isPublicOnly;
-
+      const recipients = queue.map((r) => ({
+        address: r.address, amount: r.amount / 1e8, narration: r.narration, type: r.txnType,
+      }));
       try {
-        if (useRawTx) {
-          await withUnlock(async () => {
-            const inputs = selectedUtxos.map((u) => ({ txid: u.txid, vout: u.vout }));
-            const totalIn = selectedUtxos.reduce((s, u) => s + Number(u.amount || 0), 0);
-            const outputs = {};
-            let totalOut = 0;
-            for (const r of queue) {
-              outputs[r.address] = Number(r.amount) || 0;
-              totalOut += outputs[r.address];
-            }
-            // The fee the user set in Options, not a constant: a raw
-            // transaction pays exactly what we subtract here.
-            let feePerTx = 0.0001;
-            try {
-              const info = await rpc('getinfo', []);
-              if (info && Number(info.paytxfee) > 0) feePerTx = Number(info.paytxfee);
-            } catch (_) { /* keep the default */ }
-            const change = totalIn - totalOut - feePerTx;
-            if (change < 0) throw new Error('Selected inputs are smaller than recipients + fee.');
-            if (change > 0.00000001) {
-              const cAddr = changeAddress || await rpc('getnewaddress', []);
-              outputs[cAddr] = Math.round(change * 1e8) / 1e8;
-            }
-            const raw    = await rpc('createrawtransaction', [inputs, outputs]);
-            const signed = await rpc('signrawtransaction', [raw]);
-            if (!signed || !signed.hex || signed.complete === false)
-              throw new Error('signrawtransaction returned incomplete result');
-            await rpc('sendrawtransaction', [signed.hex]);
-          });
-          // Selection consumed; clear for next send.
-          if (window.__aliasShim && window.__aliasShim.coinControl)
-            window.__aliasShim.coinControl.selected = [];
-        } else {
-          await withUnlock(async () => {
-            for (const r of queue) {
-              const params = [r.address, r.amount];
-              if (r.narration) params.push(r.label, r.narration);
-              else if (r.label) params.push(r.label);
-              await rpc(rpcFor(r.txnType), params);
-            }
-          });
-        }
-        dispatch('bridge', 'sendCoinsResult', true);
+        await withUnlock(async () => {
+          let maxfee = 0;
+          for (;;) {
+            const r = await rpc('sendcoins', [recipients, coinControl, { maxfee }]);
+            if (!r || r.needfee === undefined) return r;
+            // SpectreGUI::askFee: only a fee above the one set in Options.
+            const ask = 'To process this transaction, a fee of ' + formatAmount(r.needfee) +
+              ' ALIAS will be charged to support the network. Do you want to submit the transaction?';
+            if (!await confirmDialog('Confirm transaction fee', ask, { fee: r.needfee })) throw new Error('cancelled');
+            maxfee = r.needfee;
+          }
+        });
       } catch (e) {
-        logRpcError('sendCoins', e);
-        dispatch('bridge', 'sendCoinsResult', false);
+        logRpcError('sendcoins', e);
+        return fail(e && e.message === 'cancelled' ? '' : String((e && e.message) || e));
       }
+      // As 4.4.1: the labels typed go to the address book, the coin
+      // selection is used up, and success is announced. Not setaccount:
+      // relabelling an address with it can create a new own address.
+      for (const r of queue) {
+        if (!r.label) continue;
+        try { await rpc('addressbook', ['label', r.address, r.label]); }
+        catch (e) { logRpcError('addressbook label', e); }
+      }
+      if (window.aliasBridge.coinControlSelect) {
+        await window.aliasBridge.coinControlSelect([]);
+        await window.aliasBridge.coinControlPay([]);
+      }
+      await showMessage('Send Coins', 'Transaction successfully created.');
+      dispatch('bridge', 'sendCoinsResult', true);
     },
 
     // --- generic catch-all ---
@@ -927,58 +916,22 @@ window.addEventListener('unhandledrejection', (e) => {
       console.warn('[shim] userAction: unsupported action shape', action);
     },
 
-    // --- mnemonic / extkey ---
-    getNewMnemonic: async function (passphrase, language) {
-      try {
-        const r = await rpc('mnemonic', ['new', passphrase || '', language || 'english']);
-        dispatch('bridge', 'getNewMnemonicResult', true, r && (r.mnemonic || r));
-      } catch (e) {
-        logRpcError('mnemonic new', e);
-        dispatch('bridge', 'getNewMnemonicResult', false, e.message || String(e));
-      }
+    // --- mnemonic / extkey: the daemon's walletmanagement command returns
+    // the same maps 4.4.1's SpectreBridge emitted, error_msg included.
+    // The setters also return that map, which the page awaits.
+    getNewMnemonic: function (passphrase, language) {
+      return walletManagement('getNewMnemonicResult', ['newmnemonic', passphrase || '', parseInt(language, 10) || 1]);
     },
-    // UI signature (spectre.js): (mnemonic, passphrase, label, bip44, scanFromTime).
-    // Daemon RPC: `mnemonic import <words> [passphrase] [bip44] [scanchain] [label]`.
-    importFromMnemonic: async function (mnemonic, passphrase, label, bip44, scanFromTime) {
-      try {
-        const params = ['import', mnemonic || '', passphrase || ''];
-        // bip44 + scanchain are positional booleans; emit them only if either
-        // is requested so older daemons that ignore them still work.
-        if (bip44 || scanFromTime) {
-          params.push(bip44 ? true : false);
-          params.push(scanFromTime ? true : false);
-        }
-        if (label) params.push(label);
-        const r = await rpc('mnemonic', params);
-        dispatch('bridge', 'importFromMnemonicResult', true, r);
-      } catch (e) {
-        logRpcError('mnemonic import', e);
-        dispatch('bridge', 'importFromMnemonicResult', false, e.message || String(e));
-      }
+    importFromMnemonic: function (mnemonic, passphrase, label, bip44, scanFromTime) {
+      return walletManagement('importFromMnemonicResult',
+        ['importmnemonic', mnemonic || '', passphrase || '', label || '', !!bip44, Number(scanFromTime) || 0], true);
     },
-    extKeyAccList: async function () {
-      try {
-        const r = await rpc('extkey', ['list', 'accounts']);
-        dispatch('bridge', 'extKeyAccListResult', r);
-      } catch (e) { logRpcError('extkey list accounts', e); }
-    },
-    extKeyList: async function () {
-      try {
-        const r = await rpc('extkey', ['list']);
-        dispatch('bridge', 'extKeyListResult', r);
-      } catch (e) { logRpcError('extkey list', e); }
-    },
-    extKeySetDefault: async function (idHex) {
-      try { await rpc('extkey', ['setdefault', idHex]); dispatch('bridge', 'extKeySetDefaultResult', true); }
-      catch (e) { logRpcError('extkey setdefault', e); dispatch('bridge', 'extKeySetDefaultResult', false); }
-    },
-    extKeySetMaster: async function (idHex) {
-      try { await rpc('extkey', ['setmaster', idHex]); dispatch('bridge', 'extKeySetMasterResult', true); }
-      catch (e) { logRpcError('extkey setmaster', e); dispatch('bridge', 'extKeySetMasterResult', false); }
-    },
-    extKeySetActive: async function (idHex, active) {
-      try { await rpc('extkey', ['options', idHex, 'active', active ? '1' : '0']); dispatch('bridge', 'extKeySetActiveResult', true); }
-      catch (e) { logRpcError('extkey setactive', e); dispatch('bridge', 'extKeySetActiveResult', false); }
+    extKeyAccList: function () { return walletManagement('extKeyAccListResult', ['accountlist']); },
+    extKeyList:    function () { return walletManagement('extKeyListResult', ['keylist']); },
+    extKeySetDefault: function (id) { return walletManagement('extKeySetDefaultResult', ['setdefault', id || '']); },
+    extKeySetMaster:  function (id) { return walletManagement('extKeySetMasterResult', ['setmaster', id || '']); },
+    extKeySetActive:  function (id, active) {
+      return walletManagement('extKeySetActiveResult', ['setactive', id || '', String(active)]);
     },
 
     // --- Open the standalone Coin Control window (Send page button calls
@@ -987,14 +940,12 @@ window.addEventListener('unhandledrejection', (e) => {
       if (window.aliasBridge && window.aliasBridge.openCoinControl) window.aliasBridge.openCoinControl();
     },
 
-    // --- coin control. Selected UTXOs are stored in
-    // `window.__aliasShim.coinControl.selected` (array of {txid, vout, amount}).
-    // sendCoins honors selections only when the Send page's "Coin Control"
-    // toggle is on (the `useCoinControl` bool passed to sendCoins).
-    // updateCoinControlAmount fires when amount changes — used by the original
-    // C++ side to recompute fee estimates. Without raw-tx integration the
-    // estimate stays at the daemon default, so this is a no-op for v1.
-    updateCoinControlAmount: function () { /* no-op until raw-tx coin control lands */ },
+    // The Send page's total, for the Coin Control fee and change labels
+    // (CoinControlDialog::payAmounts).
+    updateCoinControlAmount: async function (amount) {
+      await window.aliasBridge.coinControlPay([Math.round(Number(amount) || 0)]);
+      updateCoinControlLabels();
+    },
   };
 
   // ---------- optionsModel / walletModel ----------
@@ -1039,8 +990,20 @@ window.addEventListener('unhandledrejection', (e) => {
   window.__aliasShim = {
     dispatch, proxies,
     translations: null,           // { 'English text': 'Translated text', ... }
-    coinControl: { selected: [] }, // [{txid, vout, amount}] — populated by future CC UI
   };
+
+  // The Send page's Coin Control labels, as CoinControlDialog::updateLabels
+  // sent them: on every selection change and every amount change.
+  async function updateCoinControlLabels() {
+    try {
+      const state = await window.aliasBridge.coinControlGet();
+      const l = await rpc('coincontrol', ['labels', state.selected, state.payAmounts]);
+      dispatch('bridge', 'emitCoinControlUpdate', l.quantity, l.amount, l.fee, l.afterfee,
+        l.bytes, l.priority, l.low, l.change);
+    } catch (e) { logRpcError('coincontrol labels', e); }
+  }
+  if (window.aliasBridge && window.aliasBridge.onCoinControlChanged)
+    window.aliasBridge.onCoinControlChanged(updateCoinControlLabels);
 
   // ---------- QWebChannel API surface ----------
 
@@ -1114,115 +1077,35 @@ window.addEventListener('unhandledrejection', (e) => {
   const STATUS_MS = 5000;
   const POLL_MS = 8000;
 
-  // Map daemon listtransactions output → the compact shape the original C++
-  // bridge serialized for the UI. See alias-wallet-ui/assets/js/spectre.js
-  // appendTransactions / overviewPage.updateTransaction for fields used.
-  // Field rules follow the 4.4.x Qt bridge (TransactionModel::addTransaction,
-  // TransactionRecord, TransactionTableModel): the transactions table reads
-  // every field below and throws if one is missing.
-  const TX_KIND = {
-    //            [t_i public, t_i private, t, public label, private label]
-    receive:     [9,  13, 'input',       'Public received with', 'Private received with'],
-    send:        [7,  14, 'output',      'Public sent to',       'Private sent to'],
-    generate:    [1,  2,  'staked',      'Public staked',        'Private staked'],
-    immature:    [1,  2,  'staked',      'Public staked',        'Private staked'],
-    orphan:      [1,  2,  'staked',      'Public staked',        'Private staked'],
-    donated:     [3,  4,  'donated',     'Public donated',       'Private donated'],
-    contributed: [5,  6,  'contributed', 'Public contributed',   'Private contributed'],
-    move:        [11, 12, 'inout',       'Public sent to self',  'Private sent to self'],
-  };
-  const STAKE_MIN_CONFIRMATIONS = 450;  // chainparams.cpp nStakeMinConfirmations
-  const MIN_ANON_SPEND_DEPTH = 10;      // anon/ringsig.h
-  const RECOMMENDED_CONFIRMATIONS = 6;  // TransactionRecord::RecommendedNumConfirmations
-
-  // 4.4.x showed a stake whose reward went to the foundation as one record:
-  // "contributed" (or "donated"), +reward, to the foundation's address. The
-  // daemon lists it twice under one txid -- the reward as "generate" and,
-  // once mature, a "contributed"/"donated" send of -reward -- which showed
-  // two rows and took two of the overview's seven recent slots.
-  function mergeStakeEntries(txs, labels) {
-    const gifts = new Map();
-    for (const t of txs)
-      if (t.category === 'contributed' || t.category === 'donated') gifts.set(t.txid, t);
-    const rewarded = new Set(txs.filter((t) => t.category === 'generate').map((t) => t.txid));
-    const out = [];
-    for (const t of txs) {
-      const gift = gifts.get(t.txid);
-      if (!gift || !rewarded.has(t.txid)) { out.push(t); continue; }
-      if (t === gift) continue;
-      if (t.category !== 'generate') { out.push(t); continue; }
-      out.push(Object.assign({}, t, {
-        category: gift.category,
-        address:  gift.address,
-        account:  rebrandLabel((labels && labels.get(gift.address)) || ''),
-      }));
-    }
-    return out;
-  }
-
-  function translateTx(rpcTx) {
-    const sat = Math.round((Number(rpcTx.amount) || 0) * 1e8);
-    const isPrivate = rpcTx.currency === 'PRIVATE';
-    const kind = TX_KIND[rpcTx.category] || [0, 0, 'other', 'Other', 'Other'];
-    const conf = Number(rpcTx.confirmations) || 0;
-    const time = Number(rpcTx.time) || 0;
-
-    // TransactionStatus index (s_i), icon (s) and status text (tt).
-    let s_i, s, tt;
-    const clock = (need) => {
-      const step = Math.floor((conf * 3) / need) + 1;
-      return step === 1 ? 'fa-clock-o grey' : step === 2 ? 'fa-clock-o lightgreen' : 'fa-clock-o green';
-    };
-    if (rpcTx.category === 'orphan') {
-      s_i = 9; s = 'fa-exclamation-triangle grey';
-      tt = 'Orphan ' + (isPrivate ? 'ALIAS (private)' : 'ALIAS (public)') + ' stake, someone else submitted the block before you.';
-    } else if (conf < 0) {
-      s_i = 6; s = 'fa-exclamation-triangle red'; tt = 'Conflicted';
-    } else if (rpcTx.category === 'immature') {
-      s_i = 7; s = clock(STAKE_MIN_CONFIRMATIONS);
-      tt = 'Immature (' + conf + ' confirmations, will be available after ' + STAKE_MIN_CONFIRMATIONS + ')';
-    } else if (conf === 0) {
-      s_i = 4; s = 'fa-question-circle grey'; tt = 'Unconfirmed';
-    } else {
-      const need = isPrivate ? MIN_ANON_SPEND_DEPTH : RECOMMENDED_CONFIRMATIONS;
-      if (conf < need) {
-        s_i = 5; s = clock(need);
-        tt = 'Confirming (' + conf + ' of ' + need + (isPrivate ? ' required' : ' recommended') + ' confirmations)';
-      } else {
-        s_i = 0; s = 'fa-check-circle green'; tt = 'Confirmed (' + conf + ' confirmations)';
-      }
-    }
-    const countsForBalance = s_i === 0 || s_i === 5 || s_i === 7;
-
-    const address = rpcTx.address || '';
-    const label = rpcTx.account || '';
-    const shortAddr = address.length === 102 ? address.substr(0, 34) + '...' : address;
-    const ad_d = !address ? 'unknown' : label ? label : shortAddr;
-    const amount = formatAmount(sat);
-
+  // One row of the transaction table, from the daemon's
+  // listtransactionrecords, which ports 4.4.1's TransactionRecord and
+  // TransactionTableModel; these are the fields TransactionModel::
+  // addTransaction sent to the UI.
+  function recordRow(r) {
     return {
-      id:      rpcTx.txid || '',
-      tt:      tt,
-      c:       conf,
-      s:       s,
-      s_i:     s_i,
-      d:       time,
-      d_s:     time ? formatDateTime(time * 1000) : '',
-      t:       kind[2],
-      t_i:     isPrivate ? kind[1] : kind[0],
-      t_l:     isPrivate ? kind[4] : kind[3],
-      ad_c:    !countsForBalance ? '#808080' : label ? '#000000' : '#8c8c8c',
-      ad:      address,
-      ad_l:    label,
-      ad_d:    ad_d,
-      n:       rpcTx.narration || '',
-      am_c:    !countsForBalance ? '#808080' : sat < 0 ? '#ff0000' : '#000000',
-      am:      sat,
-      am_d:    countsForBalance ? amount : '[' + amount + ']',
-      am_curr: isPrivate ? 'PRIVATE' : 'PUBLIC',
-      la:      label,
+      id:      r.id,
+      tt:      r.tooltip,
+      c:       r.depth,
+      s:       r.decoration,
+      s_i:     r.status,
+      d:       r.time,
+      d_s:     r.time ? formatDateTime(r.time * 1000) : '',
+      t:       r.type_short,
+      t_i:     r.type,
+      t_l:     r.type_label,
+      ad_c:    r.address_color,
+      ad:      r.address,
+      ad_l:    rebrandLabel(r.label || ''),
+      ad_d:    rebrandLabel(r.address_display || ''),
+      n:       r.narration || '',
+      am_c:    r.amount_color,
+      am:      r.amount,
+      am_d:    r.amount_display,
+      am_curr: r.currency,
+      am_unit: 0,
     };
   }
+
 
   // Map getinfo.unlocked_until → WalletModel::EncryptionStatus enum.
   //   0 = Unencrypted, 1 = Unlocked, 2 = Locked
@@ -1622,11 +1505,8 @@ window.addEventListener('unhandledrejection', (e) => {
 
   function onBridgeReady() {
     const seenTxids = new Set();
-    const sentAddresses = new Map();  // address -> label/pubkey/type last sent
-    // address -> { mine, pubkey } from validateaddress. Neither changes for
-    // an address, so each is asked once.
+    // address -> { pubkey } from validateaddress, asked once per address.
     const addressInfo = new Map();
-    const addressLabels = new Map();  // every address-book label, hidden ones too
     // The first poll loads the whole history, as 4.4.x listed it. Later polls
     // take only the newest entries: that covers every status still changing
     // (a stake matures after 450 blocks, about 12 h), and the UI's merge
@@ -1635,35 +1515,13 @@ window.addEventListener('unhandledrejection', (e) => {
     let historyLoaded = false;
     const TX_ALL = 1000000000;
     const TX_RECENT = 200;
-
-    // Entries whose status can still change, by txid, as last listed. A row
-    // only updates while listtransactions lists it, so one that drops out --
-    // an orphaned stake on a daemon without the orphan listing fix, or a stake
-    // pushed past the newest TX_RECENT entries -- froze, e.g. at "Immature, 1
-    // confirmation". 4.4.x re-read every row on each block; this does the same.
-    const pendingTxs = new Map();
-    const PENDING_STATUS = new Set([4, 5, 7]);  // unconfirmed, confirming, immature
-
-    async function recheckUnlisted(listedIds) {
-      const updates = [];
-      for (const [txid, entry] of pendingTxs) {
-        if (listedIds.has(txid)) continue;
-        let conf;
-        try {
-          conf = Number((await rpc('gettransaction', [txid])).confirmations);
-        } catch (e) {
-          // Only a definite "not known" counts; a timeout is asked again.
-          if (!/No information available/i.test(String(e && e.message || e))) continue;
-          conf = -1;
-        }
-        if (!Number.isFinite(conf)) continue;
-        let category = entry.category;
-        if (entry.generated && conf < 1) category = 'orphan';
-        else if (category === 'immature' && conf >= STAKE_MIN_CONFIRMATIONS) category = 'generate';
-        updates.push(Object.assign({}, entry, { category, confirmations: conf }));
-      }
-      return updates;
-    }
+    // 4.4.x re-read every row's status on each block. A poll reads only the
+    // newest rows, so it reads as far back as the oldest row whose status can
+    // still change (unconfirmed, confirming, immature), or a stake would
+    // freeze at "Immature" once newer rows pushed it out of the window.
+    const PENDING_STATUS = new Set([4, 5, 7]);
+    const pendingIds = new Set();
+    let txWindow = TX_RECENT;
     let lastEncStatus = '';  // encryption status, plus 's' when unlocked for staking only
 
     // Blank the RESERVED balance row at startup. The UI's formatValue clears
@@ -1767,86 +1625,53 @@ window.addEventListener('unhandledrejection', (e) => {
 
     async function pollOnce() {
       let txs = null;
-      try { txs = await rpc('listtransactions', ['*', historyLoaded ? TX_RECENT : TX_ALL, 0]); } catch (_) {}
+      try { txs = await rpc('listtransactionrecords', [historyLoaded ? txWindow : TX_ALL, 0]); } catch (_) {}
 
       // Populate the Receive + Address Book tabs by dispatching emitAddresses.
-      //
-      // Data sources:
-      //   listreceivedbyaddress 0 true  → every address-book entry + label.
-      //     validateaddress says whether it is the wallet's own (Receive tab,
-      //     type=R) or someone else's (Address Book, type=S), as 4.4.x did.
-      //   listprivateaddresses         → stealth addresses in "addresses".
-      //     Its "Stealth Address" key repeats per address, so JSON keeps only
-      //     the last one; it is read only from daemons without "addresses".
-      //
-      // If listreceivedbyaddress returns empty (fresh wallet — wizard set up
-      // master+account but didn't generate default addresses) seed the two
-      // defaults so the Receive tab matches the original.
+      // `addressbook list` is 4.4.1's AddressTableModel: own addresses go to
+      // the Receive tab (type R), everyone else's to the Address Book (S),
+      // private (stealth) ones included. A fresh wallet gets the two default
+      // addresses, as the wizard of 4.4.x made them.
       try {
         // A failed call (e.g. a 30 s timeout while the daemon is busy after
         // an update) is not an empty wallet: creating the defaults then added
         // a second "Default Public/Private Address" to wallets that had them.
-        let byAddr = await rpc('listreceivedbyaddress', [0, true]).catch(() => null);
-        for (const r of (Array.isArray(byAddr) ? byAddr : [])) if (r.address) addressLabels.set(r.address, r.account || '');
-        if (Array.isArray(byAddr) && byAddr.length === 0) {
-          try { await rpc('getnewaddress',        ['Default Public Address']);  } catch (_) {}
-          byAddr = await rpc('listreceivedbyaddress', [0, true]).catch(() => null);
+        let book = await rpc('addressbook', ['list']).catch(() => null);
+        if (!Array.isArray(book)) throw new Error('no address list');
+        let created = false;
+        if (!book.some((r) => r.ismine && !r.stealth)) {
+          try { await rpc('getnewaddress', ['Default Public Address']); created = true; } catch (_) {}
         }
-        let privAddrs = await rpc('listprivateaddresses', []).catch(() => null);
-        if (privAddrs && !privAddrs['Stealth Address']) {
-          try { await rpc('getnewprivateaddress', ['Default Private Address']); } catch (_) {}
-          privAddrs = await rpc('listprivateaddresses', []).catch(() => null);
+        if (!book.some((r) => r.ismine && r.stealth)) {
+          try { await rpc('getnewprivateaddress', ['Default Private Address']); created = true; } catch (_) {}
         }
-        const items = [];
+        if (created) book = await rpc('addressbook', ['list']);
+        const rows = book.filter((r) => r.address && !HIDDEN_LABELS.includes(r.label || '') && !isMappingLabel(r.label || ''));
 
-        // Public side.
-        const publicRows = (Array.isArray(byAddr) ? byAddr : []).filter((r) => {
-          const rawLbl = r.account || '';
-          return r.address && !HIDDEN_LABELS.includes(rawLbl) && !isMappingLabel(rawLbl);
-        });
-        const unknown = publicRows.filter((r) => !addressInfo.has(r.address));
+        // The public key column, for own public addresses (4.4.1 pubkeyForAddress).
+        const unknown = rows.filter((r) => r.ismine && !r.stealth && !addressInfo.has(r.address));
         // 4 at a time: each takes an RPC thread, and more would leave none
         // for the status calls.
         for (let i = 0; i < unknown.length; i += 4) {
           await Promise.all(unknown.slice(i, i + 4).map(async (r) => {
             try {
               const v = await rpc('validateaddress', [r.address]);
-              if (v && v.isvalid) addressInfo.set(r.address, { mine: !!v.ismine, pubkey: pubkeyBase58(v.pubkey) });
+              if (v && v.isvalid) addressInfo.set(r.address, { pubkey: pubkeyBase58(v.pubkey) });
             } catch (_) { /* asked again next poll */ }
           }));
         }
-        for (const r of publicRows) {
+        const items = [];
+        for (const r of rows) {
+          const lbl = rebrandLabel(r.label || '');
           const info = addressInfo.get(r.address);
-          // Unknown until validateaddress answers: a row put in the wrong tab
-          // would not move later.
-          if (!info) continue;
-          const lbl = rebrandLabel(r.account || '');
+          if (r.ismine && !r.stealth && !info) continue;  // shown once the key is known
           items.push({
             address:     r.address,
             label:       lbl || '(no label)',
             label_value: lbl,
-            pubkey:      info.pubkey,
-            type:        info.mine ? 'R' : 'S',
-            at:          1,  // AT_Normal
-          });
-        }
-
-        // Stealth side.
-        let stealth = Array.isArray(privAddrs && privAddrs.addresses) ? privAddrs.addresses : [];
-        if (!stealth.length && privAddrs && privAddrs['Stealth Address']) {
-          const raw = String(privAddrs['Stealth Address']);
-          const sep = raw.indexOf(' - ');
-          stealth = [{ address: sep === -1 ? raw : raw.slice(0, sep),
-                       label:   sep === -1 ? 'Default Private Address' : raw.slice(sep + 3) }];
-        }
-        for (const p of stealth) {
-          if (p.address) items.push({
-            address:     p.address,
-            label:       p.label || '(no label)',
-            label_value: p.label || '',
-            pubkey:      'Stealth Address',
-            type:        'R',
-            at:          2,  // 2 = Private/Stealth
+            pubkey:      r.stealth ? 'Stealth Address' : r.ismine ? info.pubkey : 'n/a',
+            type:        r.ismine ? 'R' : 'S',
+            at:          r.stealth ? 2 : 1,
           });
         }
 
@@ -1862,46 +1687,34 @@ window.addEventListener('unhandledrejection', (e) => {
       } catch (e) { /* best-effort */ }
 
       if (Array.isArray(txs)) {
-        // A recent-only window can start between the two entries of a
-        // contributed stake; that stake was complete in an earlier poll.
-        let recent = txs;
-        if (historyLoaded && txs.length === TX_RECENT) recent = txs.filter((t) => t.txid !== txs[0].txid);
-        const listed = mergeStakeEntries(recent, addressLabels);
-        const entries = listed.concat(await recheckUnlisted(new Set(listed.map((t) => t.txid))));
-        const translated = entries.map(translateTx);
-        entries.forEach((entry, i) => {
-          if (PENDING_STATUS.has(translated[i].s_i)) pendingTxs.set(entry.txid, entry);
-          else pendingTxs.delete(entry.txid);
-        });
+        const translated = txs.map(recordRow);
+        const listed = new Set(translated.map((t) => t.id));
+        // Missing pending rows: read further back next time.
+        const missing = [...pendingIds].some((id) => !listed.has(id));
+        pendingIds.clear();
+        let deepest = -1;
+        translated.forEach((t, i) => { if (PENDING_STATUS.has(t.s_i)) { pendingIds.add(t.id); deepest = i; } });
+        txWindow = missing ? txWindow * 2 : Math.max(TX_RECENT, deepest + 1 + 50);
         // First poll replaces the table with the whole history; later ones
         // merge the newest entries into it.
         dispatch('bridge', 'emitTransactions', translated, !historyLoaded);
         historyLoaded = true;
-        // Newly-seen txs (after first poll) → also fire a single-row update so
-        // the overview's recent-transactions list ticks live.
+        // A row not seen before also goes to the overview's recent list and,
+        // as SpectreGUI::incomingTransaction, to an OS notification when its
+        // type is in the Notifications option -- but not while catching up.
         if (seenTxids.size > 0) {
+          const notifications = (bridge.info.options && bridge.info.options.Notifications) || ['*'];
           for (const tx of translated) {
-            if (tx.id && !seenTxids.has(tx.id)) {
-              dispatch('bridge', 'transactionTableChanged', tx);
-              // Mirror SpectreGUI::incomingTransaction — fire an OS
-              // notification on newly-seen incoming tx (positive amount),
-              // but only if the Notifications option includes this tx type
-              // (or is "*" for everything). Matches original C++ filter.
-              try {
-                if (window.aliasBridge && window.aliasBridge.notify && Number(tx.amount) > 0) {
-                  const notifications = (bridge.info.options && bridge.info.options.Notifications) || [];
-                  const allowAll = notifications.length === 0 || notifications[0] === '*';
-                  const txType   = String(tx.type || tx.t || '').toLowerCase();
-                  if (allowAll || notifications.includes(txType)) {
-                    const body = `+${Number(tx.amount).toFixed(8)} ALIAS` + (tx.label ? ` (${tx.label})` : '');
-                    window.aliasBridge.notify('ALIAS — incoming transaction', body);
-                  }
-                }
-              } catch (_) {}
-            }
+            if (seenTxids.has(tx.id)) continue;
+            dispatch('bridge', 'transactionTableChanged', tx);
+            if (!lastCaughtUp || !window.aliasBridge || !window.aliasBridge.notify) continue;
+            if (notifications[0] !== '*' && !notifications.includes(tx.t_l)) continue;
+            const sign = tx.am > 0 ? '+' : '';
+            window.aliasBridge.notify(sign + formatAmount(tx.am) + ' ' + tx.t_l,
+              'Address: ' + tx.ad_d + '\n' + (tx.n ? 'Note: ' + tx.n + '\n' : ''));
           }
         }
-        for (const tx of translated) if (tx.id) seenTxids.add(tx.id);
+        for (const tx of translated) seenTxids.add(tx.id);
       }
     }
 

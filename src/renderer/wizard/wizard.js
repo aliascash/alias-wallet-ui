@@ -61,10 +61,11 @@
 
   function rpc(method, params) { return window.aliasBridge.rpc(method, params || []); }
 
-  // Retry an RPC call up to N times on transient errors (ECONNREFUSED,
-  // 500). Daemon goes through phases on startup where it answers
-  // getinfo but rejects wallet commands; this gives those commands a
-  // few extra seconds before we surface the failure to the user.
+  // Retry an RPC call up to N times on any error but a 4xx (ECONNREFUSED,
+  // timeouts, and every daemon error, which now arrives as its own message
+  // rather than "status code 500"). Daemon goes through phases on startup
+  // where it answers getinfo but rejects wallet commands; this gives those
+  // commands a few extra seconds before we surface the failure to the user.
   async function rpcRetry(method, params, tries = 8, delayMs = 1500) {
     let lastErr;
     for (let i = 0; i < tries; i++) {
@@ -72,7 +73,7 @@
       catch (e) {
         lastErr = e;
         const msg = String(e && e.message || e);
-        const transient = /ECONNREFUSED|status code 5\d\d|timeout/i.test(msg);
+        const transient = !/status code 4\d\d/i.test(msg);
         if (!transient) throw e;
         await new Promise(r => setTimeout(r, delayMs));
       }

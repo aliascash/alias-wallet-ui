@@ -1676,14 +1676,14 @@ var walletManagementPage = {
 
   setMaster : function() {
     var revisionCheckbox = $("#extkey-table tr.selected");
-    return revisionCheckbox.length ? (selected = $("#extkey-table tr.selected").attr("data-value").trim(), void 0 === selected || "" === selected ? (alert("Select a key from the table to set a Master."), false) : (result = bridge.extKeySetMaster(selected), "" !== result.error_msg ? (alert(result.error_msg), false) : void walletManagementPage.updateKeyList())) : (alert("Please select a key to set it as master."), false);
+    return revisionCheckbox.length ? (selected = $("#extkey-table tr.selected").attr("data-value").trim(), void 0 === selected || "" === selected ? (alert("Select a key from the table to set a Master."), false) : (Promise.resolve(bridge.extKeySetMaster(selected)).then(function(result) { "" !== result.error_msg ? alert(result.error_msg) : walletManagementPage.updateKeyList(); }), false)) : (alert("Please select a key to set it as master."), false);
   },
   extKeySetMasterResult : function(result) {
 
   },
   setDefault : function() {
     var revisionCheckbox = $("#extkey-account-table tr.selected");
-    return revisionCheckbox.length ? (selected = $("#extkey-account-table tr.selected").attr("data-value").trim(), void 0 === selected || "" === selected ? (alert("Select an account from the table to set a default."), false) : (result = bridge.extKeySetDefault(selected), "" !== result.error_msg ? (alert(result.error_msg), false) : void walletManagementPage.updateAccountList())) : (alert("Please select an account to set it as default."), false);
+    return revisionCheckbox.length ? (selected = $("#extkey-account-table tr.selected").attr("data-value").trim(), void 0 === selected || "" === selected ? (alert("Select an account from the table to set a default."), false) : (Promise.resolve(bridge.extKeySetDefault(selected)).then(function(result) { "" !== result.error_msg ? alert(result.error_msg) : walletManagementPage.updateAccountList(); }), false)) : (alert("Please select an account to set it as default."), false);
   },
   extKeySetDefaultResult : function(result) {
 
@@ -1692,8 +1692,7 @@ var walletManagementPage = {
     var e = false;
     var add = $("#extkey-account-table tr.selected");
     var $target = $("#extkey-table tr.selected");
-    return add.length || $target.length ? (add.length ? (selected = add.attr("data-value").trim(), active = add.attr("active-flag").trim(), e = true) : (selected = $target.attr("data-value").trim(), active = $target.attr("active-flag").trim()), void 0 === selected || "" === selected ? (alert("Please select an account or key to change the active status."), false) : (result = bridge.extKeySetActive(selected, active), "" !== result.error_msg ? (alert(result.error_msg), false) : void(e ? walletManagementPage.updateAccountList() :
-        walletManagementPage.updateKeyList()))) : (alert("Please select an account or key to change the active status."), false);
+    return add.length || $target.length ? (add.length ? (selected = add.attr("data-value").trim(), active = add.attr("active-flag").trim(), e = true) : (selected = $target.attr("data-value").trim(), active = $target.attr("active-flag").trim()), void 0 === selected || "" === selected ? (alert("Please select an account or key to change the active status."), false) : (Promise.resolve(bridge.extKeySetActive(selected, active)).then(function(result) { "" !== result.error_msg ? alert(result.error_msg) : e ? walletManagementPage.updateAccountList() : walletManagementPage.updateKeyList(); }), false)) : (alert("Please select an account or key to change the active status."), false);
   },
   extKeySetActiveResult : function(result) {
 

@@ -7,34 +7,47 @@
 </head>
 <body>
   <main class="dialog">
-    <h1>Coin Control</h1>
-    <p class="muted">Tick UTXOs to include in the next send. Selected outputs will be used as the transaction inputs (via createrawtransaction).</p>
-    <div class="totals">
-      <span>Quantity: <b id="qty">0</b></span>
-      <span>Selected: <b id="selectedQty">0</b></span>
-      <span>Amount: <b id="amt">0.00000000 ALIAS</b></span>
-      <span>Selected: <b id="selectedAmt">0.00000000 ALIAS</b></span>
+    <div class="labels">
+      <span>Quantity:</span><b id="l-quantity">0</b>
+      <span>Bytes:</span><b id="l-bytes">0</b>
+      <span>Amount:</span><b id="l-amount">0.00 ALIAS</b>
+      <span>Priority:</span><b id="l-priority"></b>
+      <span>Fee:</span><b id="l-fee">0.00 ALIAS</b>
+      <span class="pay">Low Output:</span><b class="pay" id="l-low">no</b>
+      <span>After Fee:</span><b id="l-afterfee">0.00 ALIAS</b>
+      <span class="pay">Change:</span><b class="pay" id="l-change">0.00 ALIAS</b>
     </div>
     <div class="view-mode">
-      <label><input type="radio" name="viewmode" value="list" checked> List mode</label>
-      <label><input type="radio" name="viewmode" value="tree"> Tree mode</label>
+      <button id="btn-select-all" class="btn">(un)select all</button>
+      <label><input type="radio" name="viewmode" value="tree" checked> Tree mode</label>
+      <label><input type="radio" name="viewmode" value="list"> List mode</label>
     </div>
     <div class="table-wrap">
       <table class="utxos">
         <thead>
           <tr>
-            <th><input type="checkbox" id="checkAll"></th>
-            <th>Amount</th><th>Address</th><th>Confirmations</th><th>Txid (n)</th>
+            <th class="c-check"></th>
+            <th data-sort="amount">Amount</th>
+            <th data-sort="label">Label</th>
+            <th data-sort="address">Address</th>
+            <th data-sort="date">Date</th>
+            <th data-sort="confirmations">Confirmations</th>
+            <th data-sort="priority">Priority</th>
           </tr>
         </thead>
-        <tbody id="rows"><tr><td colspan="5" class="loading">Loading…</td></tr></tbody>
+        <tbody id="rows"><tr><td colspan="7" class="loading">Loading…</td></tr></tbody>
       </table>
     </div>
     <footer>
-      <button id="btn-clear"   class="btn">Clear selection</button>
-      <button id="btn-close"   class="btn btn-default-action">Apply &amp; Close</button>
+      <button id="btn-ok" class="btn btn-default-action">OK</button>
     </footer>
   </main>
+  <ul id="menu" class="menu" hidden>
+    <li data-copy="address">Copy address</li>
+    <li data-copy="label">Copy label</li>
+    <li data-copy="amount">Copy amount</li>
+    <li data-copy="txid">Copy transaction ID</li>
+  </ul>
   <script src="coincontrol.js"></script>
 </body>
 </html>

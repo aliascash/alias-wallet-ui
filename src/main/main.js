@@ -388,7 +388,8 @@ function startDaemon() {
   // during a sync, and the sync icon's calls then queue behind them.
   // -conf names the file outright: daemons before Build80 look only for
   // alias.conf, which on Linux is not ALIAS.conf.
-  const daemonArgs = [`-datadir=${dataDir}`, `-conf=${aliasConfPath(dataDir)}`, '-server', '-rpcthreads=8'];
+  const daemonArgs = [`-datadir=${dataDir}`, `-conf=${aliasConfPath(dataDir)}`, '-server', '-rpcthreads=8',
+    ...optionDaemonArgs(dataDir)];
   if (process.env.ALIAS_DISABLEWALLET === '1') {
     daemonArgs.push('-disablewallet');
     console.log('ALIAS_DISABLEWALLET=1 — launching daemon with -disablewallet');
@@ -589,6 +590,12 @@ async function rpc(method, params = []) {
     // daemon logs nothing and the failure looks like a wrong password.
     proxy: false,
     timeout: method === 'walletpassphrase' ? UNLOCK_TIMEOUT_MS : 30000,
+  }).catch((e) => {
+    // The daemon answers an error with HTTP 500 and the reason in the body;
+    // axios's own message only says "status code 500", which hid every
+    // reason from the user, e.g. why a send failed.
+    const err = e && e.response && e.response.data && e.response.data.error;
+    throw err && err.message ? new Error(err.message) : e;
   });
   if (res.data.error) throw new Error(res.data.error.message);
   // getinfo does not say whether the wallet is unlocked for staking only, so
@@ -856,11 +863,79 @@ const DEFAULT_OPTIONS = {
   RowsPerPage:       10,
   VisibleTransactions: [],
 };
+// Saved options the daemon reads at startup, as 4.4.1's OptionsModel::Init
+// passed them (SoftSetArg: a value in ALIAS.conf wins, so skip those keys).
+// Fee and reserve are set the same way, exactly and not rounded.
+function optionDaemonArgs(dataDir) {
+  const stored = settings.get('options') || {};
+  let confKeys = new Set();
+  try {
+    confKeys = new Set(fs.readFileSync(aliasConfPath(dataDir), 'utf8').split(/\r?\n/)
+      .map((l) => l.split('=')[0].trim()).filter(Boolean));
+  } catch (e) { /* no conf yet */ }
+  const coins = (sat) => (Number(sat) / 1e8).toFixed(8);
+  const map = [
+    ['Staking',          'staking',          (v) => (v ? '1' : '0')],
+    ['StakingDonation',  'stakingdonation',  (v) => String(Math.max(0, parseInt(v, 10) || 0))],
+    ['MinStakeInterval', 'minstakeinterval', (v) => String(parseInt(v, 10) || 0)],
+    ['ThinMode',         'thinmode',         (v) => (v ? '1' : '0')],
+    ['ThinFullIndex',    'thinfullindex',    (v) => (v ? '1' : '0')],
+    ['ThinIndexWindow',  'thinindexmax',     (v) => String(parseInt(v, 10) || 4096)],
+    ['DetachDatabases',  'detachdb',         (v) => (v ? '1' : '0')],
+    ['Fee',              'paytxfee',         (v) => coins(Math.max(MIN_TX_FEE, Number(v) || 0))],
+    ['ReserveBalance',   'reservebalance',   (v) => coins(Math.max(0, Number(v) || 0))],
+  ];
+  const args = [];
+  for (const [option, arg, value] of map) {
+    if (!(option in stored) || confKeys.has(arg)) continue;
+    args.push(`-${arg}=${value(stored[option])}`);
+  }
+  return args;
+}
+const MIN_TX_FEE = 10000;  // nMinTxFee, satoshis
+
+// "Start ALIAS on system login", as 4.4.1's GUIUtil::SetStartOnSystemStartup:
+// a desktop file in the autostart folder on Linux, the login items elsewhere,
+// both starting the app minimized with -min.
+function autostartFile() {
+  return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'autostart', 'alias.desktop');
+}
+function getStartOnLogin() {
+  if (process.platform !== 'linux') return app.getLoginItemSettings({ args: ['-min'] }).openAtLogin;
+  try { return !/^Hidden\s*=\s*true/m.test(fs.readFileSync(autostartFile(), 'utf8')); }
+  catch (e) { return false; }
+}
+function setStartOnLogin(enable) {
+  if (process.platform !== 'linux') {
+    app.setLoginItemSettings({ openAtLogin: !!enable, args: ['-min'] });
+    return;
+  }
+  const file = autostartFile();
+  if (!enable) { fs.rmSync(file, { force: true }); return; }
+  // An AppImage runs from a temporary mount; start the image itself.
+  const exe = process.env.APPIMAGE || process.execPath;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, [
+    '[Desktop Entry]', `Version=${app.getVersion()}`, 'Type=Application', 'Name=ALIAS',
+    `Exec="${exe}" %u -min`, 'Terminal=false', 'Hidden=false',
+    'Categories=Application;Network;', 'MimeType=x-scheme-handler/alias;', '',
+  ].join('\n'));
+}
+const startMinimized = process.argv.includes('-min');
+
 ipcMain.handle('alias:daemon-started-at', () => daemonStartedAt);
 ipcMain.handle('alias:unlock-staking-only', () => walletStakingOnly);
 ipcMain.handle('alias:get-options', () => {
   const stored = settings.get('options') || {};
-  return Object.assign({}, DEFAULT_OPTIONS, stored, { Zoom: zoomPercent() });
+  const shown = { Zoom: zoomPercent(), StartAtStartup: getStartOnLogin() };
+  // Never saved: show what the daemon runs with, as 4.4.1 read -staking.
+  if (!('Staking' in stored)) {
+    try {
+      const m = fs.readFileSync(aliasConfPath(getDataDir()), 'utf8').match(/^\s*staking\s*=\s*(\S+)/m);
+      if (m) shown.Staking = !/^(0|false|no)$/i.test(m[1]);
+    } catch (e) { /* no conf: the default applies */ }
+  }
+  return Object.assign({}, DEFAULT_OPTIONS, stored, shown);
 });
 ipcMain.handle('alias:set-options', async (_event, changes) => {
   if (!changes || typeof changes !== 'object') return false;
@@ -868,15 +943,23 @@ ipcMain.handle('alias:set-options', async (_event, changes) => {
   const next    = Object.assign({}, DEFAULT_OPTIONS, current, changes);
   settings.set('options', next);
   if (Object.prototype.hasOwnProperty.call(changes, 'Zoom')) setZoomPercent(Number(changes.Zoom));
-  // Mirror daemon-side options that have RPC equivalents.
-  try {
-    if (Object.prototype.hasOwnProperty.call(changes, 'Fee'))
-      await rpc('settxfee', [(Number(changes.Fee) || 0) / 1e8]);
-  } catch (_) {}
-  try {
-    if (Object.prototype.hasOwnProperty.call(changes, 'ReserveBalance'))
-      await rpc('reservebalance', [true, (Number(changes.ReserveBalance) || 0) / 1e8]);
-  } catch (_) {}
+  // Apply at once what 4.4.1 applied at once (OptionsModel::setData); the
+  // rest (thin mode, detach) take effect at the next start, as they did.
+  const has = (k) => Object.prototype.hasOwnProperty.call(changes, k);
+  const live = [];
+  if (has('Fee'))              live.push(['settxfee', [Math.max(MIN_TX_FEE, Number(changes.Fee) || 0) / 1e8]]);
+  if (has('ReserveBalance'))   live.push(['reservebalance', [true, Math.max(0, Number(changes.ReserveBalance) || 0) / 1e8]]);
+  if (has('Staking'))          live.push(['setstakingoption', ['staking', !!changes.Staking]]);
+  if (has('StakingDonation'))  live.push(['setstakingoption', ['stakingdonation', Math.max(0, parseInt(changes.StakingDonation, 10) || 0)]]);
+  if (has('MinStakeInterval')) live.push(['setstakingoption', ['minstakeinterval', parseInt(changes.MinStakeInterval, 10) || 0]]);
+  for (const [method, params] of live) {
+    try { await rpc(method, params); }
+    catch (e) { console.warn(`[options] ${method} failed:`, e.message); }
+  }
+  if (has('StartAtStartup')) {
+    try { setStartOnLogin(changes.StartAtStartup); }
+    catch (e) { console.warn('[options] start on login failed:', e.message); }
+  }
   return true;
 });
 
@@ -931,11 +1014,26 @@ ipcMain.handle('alias:open-debug-log', async () => {
   if (err) shell.showItemInFolder(logPath);
 });
 
-// Coin Control — UTXO list. Read-only v1; selection not yet wired into sendCoins.
+// Coin Control. As 4.4.1's static CoinControlDialog::coinControl, the
+// selection lives here, outside both windows: the dialog edits it, the Send
+// page reads it, and every change reaches the Send page's labels at once.
 let coinControlWindow = null;
+const coinControl = { selected: [], payAmounts: [] };
+function coinControlChanged() {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('alias:coin-control-changed');
+}
+ipcMain.handle('alias:coin-control-get', () => coinControl);
+ipcMain.handle('alias:coin-control-select', (_e, selected) => {
+  coinControl.selected = Array.isArray(selected)
+    ? selected.map((o) => ({ txid: String(o.txid), vout: Number(o.vout) })) : [];
+  coinControlChanged();
+});
+ipcMain.handle('alias:coin-control-pay', (_e, amounts) => {
+  coinControl.payAmounts = Array.isArray(amounts) ? amounts.map((a) => Number(a) || 0) : [];
+});
 ipcMain.handle('alias:open-coin-control', () => {
   if (coinControlWindow && !coinControlWindow.isDestroyed()) { coinControlWindow.focus(); return; }
-  const ccSize = fitSize(760, 480);
+  const ccSize = fitSize(1000, 500);
   coinControlWindow = new BrowserWindow({
     width: ccSize.width, height: ccSize.height, useContentSize: true,
     ...minSize(620, 380),
@@ -1539,6 +1637,14 @@ async function collectPassphraseAtLogin() {
   return { passphrase: r.passphrase, stakingOnly: !!r.stakingOnly };
 }
 
+// Started from login with -min: open minimized, as 4.4.1 did.
+function showMainAtStartup() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (startMinimized) { mainWindow.showInactive(); mainWindow.minimize(); return; }
+  mainWindow.show();
+  mainWindow.focus();
+}
+
 async function routeStartup() {
   // Before isFirstLaunch(), not after. isFirstLaunch() decides by looking for
   // wallet.dat in the CURRENT data dir, and an upgrade from 4.4.x has it in
@@ -1655,10 +1761,7 @@ async function routeStartup() {
       await rpc('walletpassphrase', params);
       break;  // unlock success
     } catch (e) {
-      // The daemon answers errors with HTTP 500 and the reason in the body;
-      // axios's own message only says "status code 500".
-      const body = e && e.response && e.response.data;
-      const msg = String((body && body.error && body.error.message) || (e && e.message) || e);
+      const msg = String((e && e.message) || e);
       // Not encrypted, or an earlier attempt finished unlocking it.
       if (/unencrypted|already unlocked/i.test(msg)) break;
       console.error('[startup] unlock failed:', msg);
@@ -1693,12 +1796,12 @@ async function routeStartup() {
   const splashCloseTimeout = setTimeout(() => {
     console.warn('[startup] did-finish-load timeout — forcing main window show');
     closeSplash();
-    if (mainWindow && !mainWindow.isDestroyed()) { mainWindow.show(); mainWindow.focus(); }
+    showMainAtStartup();
   }, 12000);
   mainWindow.webContents.once('did-finish-load', () => {
     clearTimeout(splashCloseTimeout);
     closeSplash();
-    if (mainWindow && !mainWindow.isDestroyed()) { mainWindow.show(); mainWindow.focus(); }
+    showMainAtStartup();
     if (initialUriArg) dispatchUriToRenderer(initialUriArg);
     startupComplete = true;
   });
