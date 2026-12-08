@@ -271,20 +271,20 @@
     if (newAcc && newAcc.id) await rpcRetry('extkey', ['setdefaultaccount', newAcc.id]);
 
     // Create the two default addresses the original ALIAS UI shows in
-    // Receive — "Default Public Address" and "Default Private Address".
-    // Only when the wallet has none: wallet.cpp creates both itself at init,
-    // and creating them unconditionally left two "Default Public Address"
-    // rows in Receive.
+    // Receive — "Default Public" and "Default Private".
+    // Only when the wallet has none: wallet.cpp creates both itself at init
+    // (named "... Address"; the main window renames them), and creating them
+    // unconditionally left two default rows in Receive.
     try {
       // Only on a confirmed empty list; an error is not an empty wallet.
       const pub = await rpcRetry('listreceivedbyaddress', [0, true]);
       if (Array.isArray(pub) && pub.length === 0)
-        await rpcRetry('getnewaddress', ['Default Public Address']);
+        await rpcRetry('getnewaddress', ['Default Public']);
     } catch (_) {}
     try {
       const priv = await rpcRetry('listprivateaddresses', []);
       if (priv && !priv['Stealth Address'])
-        await rpcRetry('getnewprivateaddress', ['Default Private Address']);
+        await rpcRetry('getnewprivateaddress', ['Default Private']);
     } catch (_) {}
   }
 

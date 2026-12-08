@@ -138,6 +138,7 @@ window.addEventListener('unhandledrejection', (e) => {
       return '';
     }
     dispatch('bridge', 'newAddressResult', true, '', address, true);
+    addressLabels.set(address, label || '');
     const stealth = address.length > 75;
     sentAddresses.set(address, null);
     dispatch('bridge', 'emitAddresses', [{
@@ -326,6 +327,15 @@ window.addEventListener('unhandledrejection', (e) => {
   // Address rows last sent to the UI (address -> label/pubkey/type), so a
   // poll sends only changes; add and delete update it too.
   const sentAddresses = new Map();
+  // Every address book label (address -> label), from the last poll, for
+  // 4.4.1's labelForAddress: getaccount knows no private addresses.
+  const addressLabels = new Map();
+  // The daemon names a new wallet's addresses "Default Public Address" and
+  // "Default Private Address"; the client wants them without "Address".
+  const DEFAULT_LABEL_RENAMES = {
+    'Default Public Address': 'Default Public',
+    'Default Private Address': 'Default Private',
+  };
 
   const bridge = {
     // --- lifecycle ---
@@ -390,9 +400,8 @@ window.addEventListener('unhandledrejection', (e) => {
       // the lookup dialog showed "ALIAS Foundation" while picking that row
       // refilled the field with the daemon's raw "Alias Foundation", because
       // this path reads getaccount directly.
-      // Stealth addresses fail validateaddress server-side (CBitcoinAddress
-      // can't parse them) — skip silently rather than logging a 500 warning
-      // for every poll.
+      if (addressLabels.has(address)) return rebrandLabel(addressLabels.get(address));
+      // getaccount cannot parse a private (stealth) address.
       if (typeof address === 'string' && address.length > 60) return '';
       try { return rebrandLabel(await rpc('getaccount', [address]) || ''); }
       catch (_) { return ''; }
@@ -413,7 +422,8 @@ window.addEventListener('unhandledrejection', (e) => {
     // is not in the book yet.
     updateAddressLabel: async function (address, label) {
       try { await rpc('addressbook', ['label', address, label || '']); }
-      catch (e) { logRpcError('addressbook label', e); }
+      catch (e) { logRpcError('addressbook label', e); return; }
+      addressLabels.set(address, label || '');
     },
     // addressType: 0=normal, 1=stealth, 2=BIP32 (see qt/walletmodel.h).
     // UI handler: newAddressResult(success: bool, errorMsg: string,
@@ -456,6 +466,7 @@ window.addEventListener('unhandledrejection', (e) => {
       try { await rpc('addressbook', ['delete', address]); }
       catch (e) { logRpcError('addressbook delete', e); return false; }
       sentAddresses.delete(address);
+      addressLabels.delete(address);
       return true;
     },
 
@@ -1635,17 +1646,25 @@ window.addEventListener('unhandledrejection', (e) => {
       try {
         // A failed call (e.g. a 30 s timeout while the daemon is busy after
         // an update) is not an empty wallet: creating the defaults then added
-        // a second "Default Public/Private Address" to wallets that had them.
+        // a second "Default Public/Private" to wallets that had them.
         let book = await rpc('addressbook', ['list']).catch(() => null);
         if (!Array.isArray(book)) throw new Error('no address list');
         let created = false;
         if (!book.some((r) => r.ismine && !r.stealth)) {
-          try { await rpc('getnewaddress', ['Default Public Address']); created = true; } catch (_) {}
+          try { await rpc('getnewaddress', ['Default Public']); created = true; } catch (_) {}
         }
         if (!book.some((r) => r.ismine && r.stealth)) {
-          try { await rpc('getnewprivateaddress', ['Default Private Address']); created = true; } catch (_) {}
+          try { await rpc('getnewprivateaddress', ['Default Private']); created = true; } catch (_) {}
+        }
+        for (const r of book) {
+          const renamed = r.ismine && DEFAULT_LABEL_RENAMES[r.label];
+          if (!renamed) continue;
+          try { await rpc('addressbook', ['label', r.address, renamed]); created = true; }
+          catch (e) { logRpcError('addressbook label', e); }
         }
         if (created) book = await rpc('addressbook', ['list']);
+        addressLabels.clear();
+        for (const r of book) if (r.address) addressLabels.set(r.address, r.label || '');
         const rows = book.filter((r) => r.address && !HIDDEN_LABELS.includes(r.label || '') && !isMappingLabel(r.label || ''));
 
         // The public key column, for own public addresses (4.4.1 pubkeyForAddress).
