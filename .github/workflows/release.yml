@@ -340,6 +340,23 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Release tag: $tag"
 
+      # Each build replaces the installers in the existing release, which never
+      # moves its tag, so the release's "Source code" downloads stayed at
+      # whatever commit the tag was first created on. Move it to this commit.
+      # Update, else create; the update is retried for a parallel OS job that
+      # created it first.
+      - name: Point the release tag at this commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          refs="repos/${GITHUB_REPOSITORY}/git/refs"
+          gh api -X PATCH "$refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=true >/dev/null \
+            || gh api "$refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null \
+            || gh api -X PATCH "$refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+          echo "$TAG -> $GITHUB_SHA"
+
       # All three OS jobs publish into the same release tag so users find
       # win + mac + linux installers together in one release.
       - name: Publish to GitHub Release
@@ -347,8 +364,10 @@ jobs:
         uses: softprops/action-gh-release@v2.0.8
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: "ALIAS Wallet ${{ steps.tag.outputs.tag }}"
-          prerelease: true
+          prerelease: false
+          make_latest: true
           files: ${{ matrix.artifact_glob }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
