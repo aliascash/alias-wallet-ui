@@ -14,7 +14,7 @@ resources/**/aliaswalletd.exe
 resources/**/aliaswallet
 resources/**/aliaswallet.exe
 
-# Bundled Tor (fetched from Tor Project Expert Bundle, see README)
+# Bundled Tor (fetched from Tor Project Expert Bundle, see DEVELOPMENT.md)
 resources/**/Tor/
 
 # electron-builder uses ${platform}/${arch} = win32/x64 / linux/x64 / darwin/x64
