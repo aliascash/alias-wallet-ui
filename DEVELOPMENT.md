@@ -1,14 +1,16 @@
 # ALIAS Wallet Desktop: Development
 
-Electron-based desktop front-end for ALIAS Wallet. Replaces the Qt-based GUI from the legacy `alias-wallet` repo while keeping the original `alias-wallet-ui` HTML/CSS/JS look unchanged.
+Electron desktop app for ALIAS. It runs the original ALIAS wallet HTML/CSS/JS UI without Qt,
+and talks to the ALIAS daemon (`aliaswalletd`) over JSON-RPC. The daemon is built and released
+from [aliascash/alias-wallet](https://github.com/aliascash/alias-wallet).
 
 ## Architecture
 
 ```
 +-------------------------------------------+
 | Electron main process (src/main/main.js)  |
-|  - spawns aliaswalletd                    |
-|  - writes ALIAS.conf w/ random rpcpassword|
+|  - spawns and watches the daemon          |
+|  - writes ALIAS.conf with RPC credentials |
 |  - ipcMain.handle('alias:rpc')            |
 +--------------------+----------------------+
                      |  IPC
@@ -19,115 +21,154 @@ Electron-based desktop front-end for ALIAS Wallet. Replaces the Qt-based GUI fro
                      |
 +--------------------v----------------------+
 | Renderer (src/renderer/)                  |
-|  - original alias-wallet-ui (unchanged)   |
-|  - qtwebchannel/qwebchannel.js is now a   |
-|    SHIM mimicking Qt's QWebChannel and    |
-|    forwarding calls to aliasBridge.rpc    |
+|  - original ALIAS wallet UI               |
+|  - qtwebchannel/qwebchannel.js: a shim    |
+|    that mimics Qt's QWebChannel and       |
+|    forwards calls to aliasBridge.rpc      |
 +-------------------------------------------+
                      |
                      v
                aliaswalletd
-            (JSON-RPC on 36657)
+          (JSON-RPC on 127.0.0.1)
 ```
 
-The original UI calls `new QWebChannel(qt.webChannelTransport, ...)` and then `channel.objects.bridge.userAction(...)`. The shim implements the same API surface, so the legacy UI runs without modification.
+The UI calls `new QWebChannel(qt.webChannelTransport, ...)` and then
+`channel.objects.bridge.someMethod(...)`, as it did under Qt. The shim implements the same API,
+so the UI code stays close to the original.
 
 ## Layout
 
 ```
-alias-wallet-desktop/
-├── src/
-│   ├── main/main.js          # Electron main: daemon launcher + IPC
-│   ├── preload.js            # contextBridge for aliasBridge.rpc
-│   └── renderer/
-│       ├── index.html        # original alias-wallet-ui index
-│       ├── assets/           # original CSS / JS / images / plugins
-│       └── qtwebchannel/
-│           └── qwebchannel.js  # SHIM (drop-in replacement)
-├── resources/
-│   └── windows/x86_64/aliaswalletd.exe   # bundled by electron-builder
-└── package.json
+src/
+  main/main.js              Electron main: daemon launcher, watchdog, windows, IPC
+  preload.js                contextBridge for aliasBridge.rpc
+  renderer/
+    index.html              main wallet window
+    assets/                 CSS / JS / images / plugins
+    qtwebchannel/
+      qwebchannel.js        the QWebChannel shim
+    about/ coincontrol/ debug/ editaddress/ passphrase/ splash/ wizard/
+                            the other windows
+build/                      icons, installer art, NSIS script, license
+resources/<platform>/<arch>/  daemon + Tor staged for packaging (gitignored)
 ```
 
-`resources/<platform>/<arch>/aliaswalletd[.exe]` is gitignored; populate it by copying from `../alias-modernized/dist/<platform>/`.
-
-## Development
+## Running in development
 
 ```bash
 npm install
 npm run dev
 ```
 
-In dev mode (`--dev`) the daemon is loaded from `../alias-modernized/dist/<platform>/`, so the locally-built binary is picked up without copying.
-
-### Tor dependency
-
-The ALIAS daemon hardcodes a Tor subprocess and refuses to start without `Tor/tor.exe` (Windows / macOS) or `tor` on `$PATH` (Linux) next to the binary. There is no `-noonion` flag.
-
-We ship the Tor Project's **Expert Bundle** (statically linked, no DLLs):
+`--dev` loads the daemon from a sibling folder next to this repo, so a locally built daemon is
+picked up without copying:
 
 ```
-Tor/tor.exe          # from tor-expert-bundle-windows-x86_64-<ver>.tar.gz
-Tor/geoip
-Tor/geoip6
-Tor/torrc-defaults   # minimal — no pluggable transports
+<parent>/alias-modernized/dist/windows-x86_64/aliaswalletd.exe   (Windows)
+<parent>/alias-modernized/dist/linux-x86_64/aliaswalletd         (Linux, also used on macOS)
 ```
 
-Stage layout:
+Put the daemon's `Tor/` folder next to it (see below).
 
-```
-alias-modernized/dist/windows-x86_64/Tor/   # dev (npm run dev picks up from here)
-resources/windows/x86_64/Tor/               # packaged (electron-builder)
-```
+### Tor
 
-Both are gitignored — fetch with:
+The daemon starts its own Tor and refuses to run without it. It expects a `Tor/` folder next
+to the daemon binary. There is no option to run without Tor.
 
-```bash
-curl -L -o /tmp/tor.tgz \
-  https://archive.torproject.org/tor-package-archive/torbrowser/15.0.14/tor-expert-bundle-windows-x86_64-15.0.14.tar.gz
-mkdir -p /tmp/tor && tar -xzf /tmp/tor.tgz -C /tmp/tor
-# Repeat the cp into both alias-modernized/dist/windows-x86_64/Tor/ and resources/windows/x86_64/Tor/
-```
+Every daemon release zip already contains the matching `Tor/` folder next to the daemon. For
+development, unzip a daemon release from
+[alias-wallet releases](https://github.com/aliascash/alias-wallet/releases) into the folder
+above.
 
-Electron's main process seeds `geoip` / `geoip6` into the user data dir's `tor/` folder on first launch (the daemon hands those paths to Tor via `--GeoIPFile` / `--GeoIPv6File`), and spawns the daemon with `cwd` pointed at the daemon's directory so the daemon's relative `CreateProcessA("Tor/tor.exe", ...)` resolves correctly.
+On first launch the app copies `geoip` / `geoip6` into its own data folder. It starts the
+daemon with the daemon's folder as working directory, so the daemon finds `Tor/` by relative
+path.
 
 ## Building installers
 
 ```bash
-npm run build:win    # → dist/ALIAS Wallet Setup <version>.exe (nsis)
-npm run build:linux  # → dist/ALIAS Wallet-<version>.AppImage + .deb
-npm run build:mac    # → dist/ALIAS Wallet-<version>.dmg
+npm run build:win    # dist/ALIAS-Setup-<version>-<arch>.exe   (NSIS)
+npm run build:mac    # dist/ALIAS-<version>-<arch>.dmg
+npm run build:linux  # dist/ALIAS-<version>.AppImage and ALIAS-<version>-amd64.deb
 ```
 
-Each installer bundles the daemon from `resources/<platform>/<arch>/` into the packaged app under `resources/daemon/`.
+Stage the daemon first. electron-builder copies `resources/<platform>/<arch>/` into the
+packaged app's `daemon/` folder. It takes `ALIASwalletd` / `ALIASwalletd.exe`, any `*.dll`,
+and `Tor/`:
 
-CI/CD: the GitHub Actions secrets and variables required by the release workflow are documented in [CI-SECRETS.md](CI-SECRETS.md).
+| Target | Stage folder |
+|---|---|
+| Windows 64-bit | `resources/win32/x64/` |
+| Windows 32-bit | `resources/win32/ia32/` |
+| macOS Intel | `resources/darwin/x64/` |
+| macOS Apple silicon | `resources/darwin/arm64/` |
+| Linux | `resources/linux/x64/` |
 
-## RPC contract
+## Releases
 
-- Port: `36657` (loopback only).
-- User: `aliaswallet`.
-- Password: regenerated per launch (24 random bytes hex). Written to `~/.alias/ALIAS.conf` (`%APPDATA%/Alias/ALIAS.conf` on Windows, `~/Library/Application Support/Alias/ALIAS.conf` on macOS).
-- Renderer never sees credentials — all RPC goes through `ipcMain.handle('alias:rpc')`.
+A push to `master` (or a manual `workflow_dispatch`) runs
+`.github/workflows/release.yml`. It:
 
-## Porting the bridge
+1. picks the newest `5.x.y.z` daemon release that has a file for the platform, and falls back
+   to the newest `Build<n>` prerelease if there is none (override with the `DAEMON_TAG`
+   repo variable);
+2. stages that daemon and its `Tor/` folder;
+3. builds the installers on Windows, macOS and Linux;
+4. publishes them to the `v<version>` release, with the version from `package.json`.
 
-The shim at `src/renderer/qtwebchannel/qwebchannel.js` does three jobs:
+Secrets and variables the workflow needs: see [CI-SECRETS.md](CI-SECRETS.md).
+Docs-only commits can use `[skip ci]` to avoid rebuilding the installers.
 
-1. **Intercepts `new WebSocket("ws://127.0.0.1:...")`** so the UI's WebSocket-based QtWebChannel transport "connects" against an in-process fake. The fake satisfies Pace.js's `addEventListener` calls and fires `onopen` on next tick.
-2. **Provides three channel objects** (`bridge`, `optionsModel`, `walletModel`) with method implementations + a Proxy that lazily creates a dual-purpose stub for any unknown property access. The stub is BOTH callable (no-op + warn) and signal-like (`.connect/.disconnect/._emit`), so `bridge.foo()` and `bridge.foo.connect(fn)` both work for not-yet-ported names.
-3. **Polls `getinfo`** every 10 s and dispatches `walletModel.balanceChanged` so the overview page updates.
+## RPC
 
-Ported methods (forward to JSON-RPC + emit matching `*Result` signal): `jsReady`, `copy`, `paste`, `urlClicked`, `translateHtmlString`, `getAddressLabel(Async|ForSelectorAsync)`, `updateAddressLabel`, `newAddress`, `deleteAddress`, `populateTransactionTable`, `getInfo`, `getOptions`, `findBlock`, `listLatestBlocks`, `listAnonOutputs`, `validateAddress`, `signMessage`, `verifyMessage`, `transactionDetails`, `addRecipient` (queues), `sendCoins` (drains queue → per-recipient `sendtoaddress` / `sendpublictoprivate` / `sendprivate` / `sendprivatetopublic`), `getNewMnemonic`, `importFromMnemonic`, `extKeyAccList`, `extKeyList`, `extKeySetDefault`, `extKeySetMaster`, `extKeySetActive`, `userAction`.
+- Host `127.0.0.1`, port `36657`. If another program holds that port, the app picks a free
+  one.
+- User `aliaswallet`. The password is 24 random bytes (hex), created per launch, or reused
+  from an existing `ALIAS.conf` so a daemon still running from an earlier session keeps
+  working.
+- `ALIAS.conf` is written to the wallet folder with mode 0600:
+  `%APPDATA%\ALIAS` (or `%ProgramData%\ALIAS` for an all-users install) on Windows,
+  `~/Library/Application Support/ALIAS` on macOS, `~/.alias` on Linux.
+- The renderer never sees the credentials. All RPC goes through
+  `ipcMain.handle('alias:rpc')`.
 
-Still stubbed (no-op + warn — only fire on specific UI actions): `listTransactionsForBlock`, `blockDetails`, `txnDetails`, `updateCoinControlAmount`. The block-explorer details map cleanly to `getrawtransaction`+decoderawtransaction once needed; coin-control needs a shim-side selected-UTXO store wired into `sendCoins` params.
+## The bridge shim
 
-## Visual verification
+`src/renderer/qtwebchannel/qwebchannel.js` replaces Qt's C++ side. It does four jobs:
 
-Capture a screenshot of the running UI:
+1. **Fakes the WebSocket.** The UI opens `ws://127.0.0.1:...` to reach Qt's channel server.
+   The shim intercepts loopback WebSockets and "connects" them in-process.
+2. **Provides the channel objects** `bridge`, `optionsModel` and `walletModel`. Each method
+   calls the daemon over RPC and emits the matching `*Result` signal back to the UI.
+3. **Catches missing methods.** The objects are wrapped in a Proxy. Any name the shim does
+   not implement returns a stub that is both callable (no-op) and signal-like
+   (`.connect` / `.disconnect`), so the UI never crashes on it.
+4. **Polls the daemon,** as Qt's models did:
+   - every 0.5 s: connections and sync progress;
+   - every 5 s: balances, lock state and staking (`getinfo`);
+   - every 8 s: transactions and addresses.
+   A new block runs the last two at once.
+
+Wallet features that 4.4.1 did in C++ use daemon RPCs added for 5.1: `sendcoins`,
+`coincontrol`, `addressbook`, `listtransactionrecords`, `gettransactiondesc`,
+`setstakingoption` and `walletmanagement`.
+
+## Testing
+
+Screenshot the running app:
 
 ```bash
-node_modules/electron/dist/electron.exe . --dev --screenshot ui.png
+npx electron . --dev --screenshot ui.png
 ```
 
-The renderer process auto-quits 6 s after `did-finish-load`. Useful for headless regression checks.
+Options:
+
+- `--hash <tab>`: open a tab first, e.g. `send`, `receive`, `transactions`.
+- `--exec-js <file>`: run a JS file in the window and print the result.
+- `--settle <ms>`: wait time after load before capture and quit (default 10000).
+
+The app quits after the capture.
+
+To test without a real daemon, put a small mock `aliaswalletd` at the dev daemon path. It
+should read `rpcport` from `ALIAS.conf` and answer the RPC calls the UI makes (`getinfo`,
+`listunspent`, ...).
