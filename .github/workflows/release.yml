@@ -1,6 +1,7 @@
 # DECISION LOG
 # Trigger: push to main + workflow_dispatch (swap to workflow_run/repository_dispatch once daemon CI is live).
-# Daemon: by default the newest Build<n> prerelease from the daemon repo's dev branch.
+# Daemon: by default the newest 5.x full release from the daemon repo's master, else the
+#   newest Build<n> prerelease from its dev branch.
 #   Pin a specific build with the daemon_tag input or the DAEMON_TAG repo variable when
 #   cutting a release, so that build is reproducible.
 #   Daemon assets are named ALIAS-<release>-<sha>-Win64.zip / Win32.zip / Mac.zip /
@@ -21,7 +22,8 @@ on:
       daemon_tag:
         description: >-
           Daemon release tag to bundle (e.g. Build67). Leave empty to use the
-          repo variable DAEMON_TAG, else the newest Build<n> daemon prerelease.
+          repo variable DAEMON_TAG, else the newest 5.x daemon release, else the
+          newest Build<n> daemon prerelease.
         required: false
         default: ''
 
@@ -133,29 +135,35 @@ jobs:
         run: |
           tag="${{ inputs.daemon_tag || vars.DAEMON_TAG }}"
           if [ -z "$tag" ]; then
-            # Newest daemon build from the dev branch. Deliberately not
-            # `gh release view`: that returns the latest FULL release, which is
-            # a 4.4.x Qt build from master with no Mac.zip and a daemon from the
-            # other stack. Daemon builds are prereleases tagged Build<run number>,
-            # and the releases API returns newest first.
-            # Newest Build that actually HAS this platform's asset. Picking
-            # merely the newest tag is wrong: the daemon's prepareRelease job
-            # creates the release before the platform jobs upload to it, so a
-            # build still in flight appears as an empty Build<n> and every
-            # download here fails.
+            # The newest official 5.x daemon release (a full release from the
+            # daemon's master, tagged with its version, e.g. 5.1.0.0); else the
+            # newest Build<n> prerelease from its dev branch. Full releases also
+            # include the 4.4.x Qt line, hence the 5.x filter. Only a release
+            # that already HAS this platform's asset counts: the daemon's
+            # prepareRelease job creates the release before the platform jobs
+            # upload to it, so a build in flight is an empty release.
             suffix='${{ matrix.daemon_pattern }}'; suffix="${suffix#\*}"
-            tag=$(gh api "repos/${{ vars.DAEMON_REPO || 'aliascash/alias-wallet' }}/releases" \
-                  | jq -r --arg s "$suffix" '[ .[]
-                        | select(.prerelease)
-                        | select(.tag_name | test("^Build[0-9]+$"))
+            releases=$(gh api --paginate "repos/${{ vars.DAEMON_REPO || 'aliascash/alias-wallet' }}/releases" | jq -s 'add')
+            tag=$(jq -r --arg s "$suffix" '[ .[]
+                        | select(.prerelease | not)
+                        | select(.tag_name | test("^5\\.[0-9]+\\.[0-9]+\\.[0-9]+$"))
                         | select(any(.assets[]; .name | endswith($s)))
-                        | .tag_name ][0]')
-            if [ -z "$tag" ] || [ "$tag" = "null" ]; then
-              echo "ERROR: no Build<n> daemon prerelease has an asset matching ${{ matrix.daemon_pattern }}."
-              echo "Publish one from the dev branch, or pin a tag with the daemon_tag input."
+                        | .tag_name ]
+                      | sort_by(split(".") | map(tonumber)) | last // empty' <<< "$releases")
+            if [ -z "$tag" ]; then
+              tag=$(jq -r --arg s "$suffix" '[ .[]
+                          | select(.prerelease)
+                          | select(.tag_name | test("^Build[0-9]+$"))
+                          | select(any(.assets[]; .name | endswith($s)))
+                          | .tag_name ]
+                        | sort_by(ltrimstr("Build") | tonumber) | last // empty' <<< "$releases")
+            fi
+            if [ -z "$tag" ]; then
+              echo "ERROR: no 5.x daemon release or Build<n> prerelease has an asset matching ${{ matrix.daemon_pattern }}."
+              echo "Publish one from the daemon repo, or pin a tag with the daemon_tag input."
               exit 1
             fi
-            echo "Using latest daemon build: $tag"
+            echo "Using latest daemon release: $tag"
           else
             echo "Using pinned daemon tag: $tag"
           fi
