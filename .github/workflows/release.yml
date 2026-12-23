@@ -329,8 +329,6 @@ jobs:
         env:
           CSC_LINK_IN: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD_IN: ${{ secrets.CSC_KEY_PASSWORD }}
-          # ARM deb packaging uses the system fpm (bundled fpm is x86_64 only).
-          USE_SYSTEM_FPM: ${{ matrix.label == 'linux-arm64' && 'true' || '' }}
         run: |
           if [ -n "$CSC_LINK_IN" ]; then
             echo "Code-signing certificate present; building signed."
@@ -339,6 +337,12 @@ jobs:
           else
             echo "No code-signing certificate; building unsigned."
             export CSC_IDENTITY_AUTO_DISCOVERY=false
+          fi
+          # ARM deb packaging uses the system fpm (bundled fpm is x86_64 only).
+          # Export it only here: electron-builder treats a defined-but-empty
+          # USE_SYSTEM_FPM as enabled, which breaks the x64 build's bundled fpm.
+          if [ "${{ matrix.label }}" = "linux-arm64" ]; then
+            export USE_SYSTEM_FPM=true
           fi
           npm run ${{ matrix.build_script }} -- --${{ matrix.electron_arch }}
 
