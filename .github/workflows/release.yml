@@ -5,7 +5,7 @@
 #   Pin a specific build with the daemon_tag input or the DAEMON_TAG repo variable when
 #   cutting a release, so that build is reproducible.
 #   Daemon assets are named ALIAS-<release>-<sha>-Win64.zip / Win32.zip / Mac.zip /
-#   Mac-arm64.zip / Linux.zip.
+#   Mac-arm64.zip / Linux.zip / Linux-arm64.zip.
 # Signing: optional — CSC_LINK + CSC_KEY_PASSWORD enable it; unsigned builds trigger SmartScreen/Gatekeeper warnings.
 # Auth: GITHUB_TOKEN covers this repo; swap GH_TOKEN to a PAT (secrets.DAEMON_REPO_PAT) if daemon repo is private/cross-org.
 
@@ -96,6 +96,19 @@ jobs:
               dist/*.AppImage
               dist/*.deb
 
+          # Raspberry Pi (aarch64). The daemon archive carries no Tor on ARM, so
+          # the app relies on the system tor; build:linux-arm emits a .deb only
+          # (AppImage cannot declare dependencies) and makes it depend on tor.
+          - os: ubuntu-24.04-arm
+            label: linux-arm64
+            electron_arch: arm64
+            daemon_pattern: "*Linux-arm64.zip"
+            stage_dir: resources/linux/arm64
+            daemon_bin: aliaswalletd
+            daemon_name: ALIASwalletd
+            build_script: build:linux-arm
+            artifact_glob: "dist/*.deb"
+
     runs-on: ${{ matrix.os }}
     name: ${{ matrix.label }}
 
@@ -119,6 +132,17 @@ jobs:
       - name: Install dependencies
         shell: bash
         run: npm ci
+
+      # electron-builder's bundled fpm is x86_64 only, so on the ARM runner the
+      # .deb is built with a system fpm instead (enabled by USE_SYSTEM_FPM in
+      # the build step). fakeroot is required by fpm's deb backend.
+      - name: Install fpm for ARM deb packaging
+        if: matrix.label == 'linux-arm64'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ruby ruby-dev build-essential fakeroot
+          sudo gem install --no-document fpm
 
       # Stage the daemon binary before electron-builder runs so that the
       # extraResources rule copies it into the packaged app's daemon/ directory.
@@ -305,6 +329,8 @@ jobs:
         env:
           CSC_LINK_IN: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD_IN: ${{ secrets.CSC_KEY_PASSWORD }}
+          # ARM deb packaging uses the system fpm (bundled fpm is x86_64 only).
+          USE_SYSTEM_FPM: ${{ matrix.label == 'linux-arm64' && 'true' || '' }}
         run: |
           if [ -n "$CSC_LINK_IN" ]; then
             echo "Code-signing certificate present; building signed."

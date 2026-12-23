@@ -11,6 +11,7 @@
     "dev": "electron . --dev",
     "build": "electron-builder",
     "build:linux": "electron-builder --linux",
+    "build:linux-arm": "electron-builder --linux deb",
     "build:win": "electron-builder --win",
     "build:mac": "electron-builder --mac"
   },
@@ -53,7 +54,8 @@
       "maintainer": "ALIAS Developers <dev@alias.cash>"
     },
     "deb": {
-      "artifactName": "${productName}-${version}-${arch}.${ext}"
+      "artifactName": "${productName}-${version}-${arch}.${ext}",
+      "fpm": ["--depends", "tor"]
     },
     "win": {
       "target": ["dir"]
