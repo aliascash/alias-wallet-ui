@@ -1,11 +1,15 @@
 # DECISION LOG
-# Trigger: push to main + workflow_dispatch (swap to workflow_run/repository_dispatch once daemon CI is live).
-# Daemon: by default the newest 5.x full release from the daemon repo's master, else the
-#   newest Build<n> prerelease from its dev branch.
-#   Pin a specific build with the daemon_tag input or the DAEMON_TAG repo variable when
-#   cutting a release, so that build is reproducible.
+# Trigger: push to main/master (stable) or dev + workflow_dispatch.
+# Daemon: the triggering branch decides which daemon channel is bundled, so the UI and
+#   daemon stay matched -
+#     main/master (stable) -> newest 5.x full release from the daemon repo's master;
+#     dev                  -> newest Build<n> prerelease from the daemon repo's dev.
+#   Pin a specific build with the daemon_tag input or the DAEMON_TAG repo variable to
+#   override the channel, so that build is reproducible.
 #   Daemon assets are named ALIAS-<release>-<sha>-Win64.zip / Win32.zip / Mac.zip /
 #   Mac-arm64.zip / Linux.zip / Linux-arm64.zip.
+# Release: stable publishes v<version> as the latest release; dev publishes
+#   v<version>-dev as a prerelease, so dev test builds never overwrite the stable installers.
 # Signing: optional — CSC_LINK + CSC_KEY_PASSWORD enable it; unsigned builds trigger SmartScreen/Gatekeeper warnings.
 # Auth: GITHUB_TOKEN covers this repo; swap GH_TOKEN to a PAT (secrets.DAEMON_REPO_PAT) if daemon repo is private/cross-org.
 
@@ -14,9 +18,11 @@ name: Build and Release Installers
 on:
   push:
     branches:
-      # `main` on the standalone desktop repo; `master` in aliascash/alias-wallet-ui.
+      # Stable: `main` on the standalone desktop repo; `master` in aliascash/alias-wallet-ui.
       - main
       - master
+      # Dev channel: bundles the daemon's dev (Build<n>) prereleases.
+      - dev
   workflow_dispatch:
     inputs:
       daemon_tag:
@@ -159,35 +165,43 @@ jobs:
         run: |
           tag="${{ inputs.daemon_tag || vars.DAEMON_TAG }}"
           if [ -z "$tag" ]; then
-            # The newest official 5.x daemon release (a full release from the
-            # daemon's master, tagged with its version, e.g. 5.1.0.0); else the
-            # newest Build<n> prerelease from its dev branch. Full releases also
-            # include the 4.4.x Qt line, hence the 5.x filter. Only a release
+            # The daemon channel is chosen by the branch building the UI, so the
+            # installer bundles a matching daemon:
+            #   dev          -> newest Build<n> prerelease (daemon's dev branch)
+            #   main/master  -> newest 5.x full release    (daemon's master branch)
+            # The 5.x filter keeps stable off the 4.4.x Qt line. Only a release
             # that already HAS this platform's asset counts: the daemon's
             # prepareRelease job creates the release before the platform jobs
             # upload to it, so a build in flight is an empty release.
             suffix='${{ matrix.daemon_pattern }}'; suffix="${suffix#\*}"
             releases=$(gh api --paginate "repos/${{ vars.DAEMON_REPO || 'aliascash/alias-wallet' }}/releases" | jq -s 'add')
-            tag=$(jq -r --arg s "$suffix" '[ .[]
-                        | select(.prerelease | not)
-                        | select(.tag_name | test("^5\\.[0-9]+\\.[0-9]+\\.[0-9]+$"))
-                        | select(any(.assets[]; .name | endswith($s)))
-                        | .tag_name ]
-                      | sort_by(split(".") | map(tonumber)) | last // empty' <<< "$releases")
+            case "${{ github.ref_name }}" in
+              dev)
+                channel="dev (newest Build<n> prerelease)"
+                tag=$(jq -r --arg s "$suffix" '[ .[]
+                            | select(.prerelease)
+                            | select(.tag_name | test("^Build[0-9]+$"))
+                            | select(any(.assets[]; .name | endswith($s)))
+                            | .tag_name ]
+                          | sort_by(ltrimstr("Build") | tonumber) | last // empty' <<< "$releases")
+                ;;
+              *)
+                channel="stable (newest 5.x full release)"
+                tag=$(jq -r --arg s "$suffix" '[ .[]
+                            | select(.prerelease | not)
+                            | select(.tag_name | test("^5\\.[0-9]+\\.[0-9]+\\.[0-9]+$"))
+                            | select(any(.assets[]; .name | endswith($s)))
+                            | .tag_name ]
+                          | sort_by(split(".") | map(tonumber)) | last // empty' <<< "$releases")
+                ;;
+            esac
             if [ -z "$tag" ]; then
-              tag=$(jq -r --arg s "$suffix" '[ .[]
-                          | select(.prerelease)
-                          | select(.tag_name | test("^Build[0-9]+$"))
-                          | select(any(.assets[]; .name | endswith($s)))
-                          | .tag_name ]
-                        | sort_by(ltrimstr("Build") | tonumber) | last // empty' <<< "$releases")
-            fi
-            if [ -z "$tag" ]; then
-              echo "ERROR: no 5.x daemon release or Build<n> prerelease has an asset matching ${{ matrix.daemon_pattern }}."
-              echo "Publish one from the daemon repo, or pin a tag with the daemon_tag input."
+              echo "ERROR: no daemon release on the $channel channel has an asset matching ${{ matrix.daemon_pattern }}."
+              echo "Publish one from the daemon repo, or pin a tag with the daemon_tag input / DAEMON_TAG variable."
               exit 1
             fi
-            echo "Using latest daemon release: $tag"
+            echo "Channel: $channel"
+            echo "Using daemon release: $tag"
           else
             echo "Using pinned daemon tag: $tag"
           fi
@@ -373,9 +387,22 @@ jobs:
         id: tag
         shell: bash
         run: |
-          tag="v$(node -p "require('./package.json').version")"
+          version="v$(node -p "require('./package.json').version")"
+          # Dev builds publish a prerelease under a -dev tag so they never
+          # overwrite the stable installers; stable builds are the latest release.
+          if [ "${{ github.ref_name }}" = "dev" ]; then
+            tag="${version}-dev"
+            prerelease=true
+            make_latest=false
+          else
+            tag="${version}"
+            prerelease=false
+            make_latest=true
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "Release tag: $tag"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "make_latest=$make_latest" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $tag (prerelease=$prerelease, make_latest=$make_latest)"
 
       # Each build replaces the installers in the existing release, which never
       # moves its tag, so the release's "Source code" downloads stayed at
@@ -403,8 +430,8 @@ jobs:
           tag_name: ${{ steps.tag.outputs.tag }}
           target_commitish: ${{ github.sha }}
           name: "ALIAS Wallet ${{ steps.tag.outputs.tag }}"
-          prerelease: false
-          make_latest: true
+          prerelease: ${{ steps.tag.outputs.prerelease }}
+          make_latest: ${{ steps.tag.outputs.make_latest }}
           files: ${{ matrix.artifact_glob }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
