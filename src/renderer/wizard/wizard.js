@@ -270,22 +270,17 @@
     const newAcc = entries2.find((e) => e.label === ACC_LABEL && e.type === 'Account');
     if (newAcc && newAcc.id) await rpcRetry('extkey', ['setdefaultaccount', newAcc.id]);
 
-    // Create the two default addresses the original ALIAS UI shows in
-    // Receive — "Default Public" and "Default Private".
-    // Only when the wallet has none: wallet.cpp creates both itself at init
-    // (named "... Address"; the main window renames them), and creating them
-    // unconditionally left two default rows in Receive.
-    try {
-      // Only on a confirmed empty list; an error is not an empty wallet.
-      const pub = await rpcRetry('listreceivedbyaddress', [0, true]);
-      if (Array.isArray(pub) && pub.length === 0)
-        await rpcRetry('getnewaddress', ['Default Public']);
-    } catch (_) {}
-    try {
-      const priv = await rpcRetry('listprivateaddresses', []);
-      if (priv && !priv['Stealth Address'])
-        await rpcRetry('getnewprivateaddress', ['Default Private']);
-    } catch (_) {}
+    // The daemon made its own two addresses at first start, in an account the
+    // seed words do not restore. Hide them, so nobody receives coins there.
+    const book = await rpcRetry('addressbook', ['list']);
+    for (const r of book) {
+      if (r.ismine && /^Default (Public|Private) Address$/.test(r.label))
+        await rpcRetry('addressbook', ['label', r.address, 'Not in seed words']);
+    }
+    // Always create both here: the wallet cannot send private coins without a
+    // private address in its default account, which receives the change.
+    await rpcRetry('getnewaddress', ['Default Public']);
+    await rpcRetry('getnewprivateaddress', ['Default Private']);
   }
 
   function setEncryptError(msg, target) {
