@@ -11,7 +11,7 @@ const crypto = require('crypto');
 const net = require('net');
 const os = require('os');
 const Store = require('electron-store');
-const { addMissingPrivateAddress } = require('./account-repair');
+const { repairSeedAccount } = require('./account-repair');
 
 const isDev      = process.argv.includes('--dev');
 const forceSetup = process.argv.includes('--first-run');  // dev: force-show wizard
@@ -732,7 +732,7 @@ ipcMain.handle('alias:wizard-complete', async (_event, passphrase) => {
   if (passphrase) {
     try {
       await rpc('walletpassphrase', [passphrase, SESSION_UNLOCK_SECS]);
-      await repairDefaultAccount();
+      await repairWallet();
       // Then locked, as 4.4.1 starts a new wallet after its login dialog.
       await rpc('walletlock', []);
     } catch (e) {
@@ -1649,9 +1649,9 @@ function showMainAtStartup() {
 }
 
 let seedBackupWarning = false;  // shown once the main window is up
-async function repairDefaultAccount() {
-  try { if (await addMissingPrivateAddress(rpc)) seedBackupWarning = true; }
-  catch (e) { console.warn('[repair] default account:', e.message); }
+async function repairWallet() {
+  try { if (await repairSeedAccount(rpc)) seedBackupWarning = true; }
+  catch (e) { console.warn('[repair] seed account:', e.message); }
 }
 
 function showSeedBackupWarning() {
@@ -1661,8 +1661,10 @@ function showSeedBackupWarning() {
     type: 'warning',
     title: 'ALIAS',
     message: 'Back up your wallet file',
-    detail: 'Your 24 seed words do not restore the coins on the addresses this '
-      + 'wallet has used until now. Only the wallet file and its password do.\n\n'
+    detail: 'ALIAS now shows new public and private addresses. The old ones '
+      + 'are hidden but still work, and your balance is unchanged.\n\n'
+      + 'Your 24 seed words do not restore the coins on the old addresses. '
+      + 'Only the wallet file and its password do.\n\n'
       + 'Close ALIAS and copy this file to a safe place:\n'
       + path.join(getDataDir(), 'wallet.dat'),
     buttons: ['OK'],
@@ -1805,7 +1807,7 @@ async function routeStartup() {
     }
   }
 
-  await repairDefaultAccount();
+  await repairWallet();
 
   // 4.4.1 unlocks at login only to load the balance and locks again unless
   // "staking only" is ticked (spectre.cpp:340, UnlockContext relock).

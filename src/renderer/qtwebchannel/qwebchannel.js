@@ -87,8 +87,9 @@ window.addEventListener('unhandledrejection', (e) => {
   // out of the address book; the rebrand still applies wherever the daemon
   // hands us that label for an address the user did pick.
   const LABEL_REWRITES = { 'Alias Foundation': 'ALIAS Foundation' };
-  // 'Not in seed words' is set by the setup wizard (installMasterKey).
-  const HIDDEN_LABELS = ['Alias Foundation', 'Not in seed words'];
+  // 'Old address (hidden)' is set by the setup wizard (installMasterKey) and
+  // account-repair.js; the first v5.1.0-dev build named it 'Not in seed words'.
+  const HIDDEN_LABELS = ['Alias Foundation', 'Old address (hidden)', 'Not in seed words'];
   // The wallet labels every one-time address it derives from a private
   // payment "sa <16 chars>..." / "ao <16 chars>...", and maps a payee's
   // one-time key to the full 102-char stealth address. 4.4.x hid these

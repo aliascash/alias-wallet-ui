@@ -275,7 +275,7 @@
     const book = await rpcRetry('addressbook', ['list']);
     for (const r of book) {
       if (r.ismine && /^Default (Public|Private) Address$/.test(r.label))
-        await rpcRetry('addressbook', ['label', r.address, 'Not in seed words']);
+        await rpcRetry('addressbook', ['label', r.address, 'Old address (hidden)']);
     }
     // Always create both here: the wallet cannot send private coins without a
     // private address in its default account, which receives the change.
