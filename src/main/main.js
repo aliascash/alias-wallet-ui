@@ -573,7 +573,12 @@ async function stopOrphanedDaemon(dataDir) {
 // stealth and anon key while holding the wallet lock. The usual 30 s cut it
 // short, the login loop took that for a wrong passphrase and asked again,
 // and every later try failed with "already unlocked" -- an endless loop.
-const UNLOCK_TIMEOUT_MS = 30 * 60 * 1000;
+//
+// The address and transaction lists wait for the same lock, which a first sync
+// can hold. Giving up after 30 s left the list empty, and the abandoned call
+// kept one of the daemon's 4 RPC threads.
+const SLOW_TIMEOUT_MS = 30 * 60 * 1000;
+const SLOW_METHODS = ['walletpassphrase', 'addressbook', 'listtransactionrecords'];
 
 let walletStakingOnly = false;  // see rpc()
 
@@ -590,7 +595,7 @@ async function rpc(method, params = []) {
     // turns every call into a 401 that never reaches the daemon -- so the
     // daemon logs nothing and the failure looks like a wrong password.
     proxy: false,
-    timeout: method === 'walletpassphrase' ? UNLOCK_TIMEOUT_MS : 30000,
+    timeout: SLOW_METHODS.includes(method) ? SLOW_TIMEOUT_MS : 30000,
   }).catch((e) => {
     // The daemon answers an error with HTTP 500 and the reason in the body;
     // axios's own message only says "status code 500", which hid every

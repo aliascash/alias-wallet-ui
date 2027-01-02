@@ -1505,7 +1505,9 @@ window.addEventListener('unhandledrejection', (e) => {
   // methods on page objects; if any one throws, jsReady() never runs and
   // bridge-ready never fires. The fallback ensures the status icons,
   // balance, address book, and tx list still update even when the
-  // upstream UI's init chain is broken.
+  // upstream UI's init chain is broken. It counts from the load event: on a
+  // slow first start the page's scripts took longer than 1.5 s, and addresses
+  // sent before connectSignals() were lost and never sent again.
   let pollStarted = false;
   function ensurePollStarted(reason) {
     if (pollStarted) return;
@@ -1514,7 +1516,9 @@ window.addEventListener('unhandledrejection', (e) => {
     onBridgeReady();
   }
   window.addEventListener('alias:bridge-ready', function () { ensurePollStarted('bridge-ready'); });
-  setTimeout(function () { ensurePollStarted('fallback-timeout'); }, 1500);
+  window.addEventListener('load', function () {
+    setTimeout(function () { ensurePollStarted('fallback-timeout'); }, 1500);
+  });
 
   function onBridgeReady() {
     const seenTxids = new Set();
@@ -1545,13 +1549,19 @@ window.addEventListener('unhandledrejection', (e) => {
     dispatch('optionsModel', 'reserveBalanceChanged', 0);
 
     // On a large wallet one poll can outlast POLL_MS; overlapping polls would
-    // pile up RPC calls and renderer work.
-    let polling = false;
-    async function poll() {
-      if (polling) return;
-      polling = true;
-      try { await pollOnce(); } finally { polling = false; }
+    // pile up RPC calls and renderer work. Addresses and transactions poll
+    // apart, so a slow history does not keep the address list empty.
+    function oneAtATime(fn) {
+      let busy = false;
+      return async function () {
+        if (busy) return;
+        busy = true;
+        try { await fn(); } finally { busy = false; }
+      };
     }
+    const pollAddresses = oneAtATime(addressesOnce);
+    const pollTransactions = oneAtATime(transactionsOnce);
+    function poll() { pollAddresses(); pollTransactions(); }
 
     // Balances and the top-right icons run on their own loop. Inside the
     // poll they waited for the transaction and address calls, which are slow
@@ -1636,10 +1646,7 @@ window.addEventListener('unhandledrejection', (e) => {
       finally { syncBusy = false; }
     }
 
-    async function pollOnce() {
-      let txs = null;
-      try { txs = await rpc('listtransactionrecords', [historyLoaded ? txWindow : TX_ALL, 0]); } catch (_) {}
-
+    async function addressesOnce() {
       // Populate the Receive + Address Book tabs by dispatching emitAddresses.
       // `addressbook list` is 4.4.1's AddressTableModel: own addresses go to
       // the Receive tab (type R), everyone else's to the Address Book (S),
@@ -1685,12 +1692,11 @@ window.addEventListener('unhandledrejection', (e) => {
         for (const r of rows) {
           const lbl = rebrandLabel(r.label || '');
           const info = addressInfo.get(r.address);
-          if (r.ismine && !r.stealth && !info) continue;  // shown once the key is known
           items.push({
             address:     r.address,
             label:       lbl || '(no label)',
             label_value: lbl,
-            pubkey:      r.stealth ? 'Stealth Address' : r.ismine ? info.pubkey : 'n/a',
+            pubkey:      r.stealth ? 'Stealth Address' : info ? info.pubkey : 'n/a',
             type:        r.ismine ? 'R' : 'S',
             at:          r.stealth ? 2 : 1,
           });
@@ -1706,7 +1712,11 @@ window.addEventListener('unhandledrejection', (e) => {
         });
         if (changed.length > 0) dispatch('bridge', 'emitAddresses', changed);
       } catch (e) { /* best-effort */ }
+    }
 
+    async function transactionsOnce() {
+      let txs = null;
+      try { txs = await rpc('listtransactionrecords', [historyLoaded ? txWindow : TX_ALL, 0]); } catch (_) {}
       if (Array.isArray(txs)) {
         const translated = txs.map(recordRow);
         const listed = new Set(translated.map((t) => t.id));
